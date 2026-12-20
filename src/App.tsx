@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   Terminal as TerminalIcon, Cpu, ShieldAlert, BarChart2, Zap, 
@@ -6,12 +6,16 @@ import {
   Code2, Sliders, ArrowRight, Radio, Activity, ExternalLink, ShieldCheck,
   TrendingUp, TrendingDown, DollarSign, BarChart3, History, Dna, Layers,
   Wallet, FileSpreadsheet, Database, Archive, ArchiveRestore, GitCommit, Calculator,
-  Coins, ArrowUpRight, FolderGit2, BrainCircuit, Brain, Swords
+  Coins, ArrowUpRight, FolderGit2, BrainCircuit, Brain, Swords, Crosshair
 } from "lucide-react";
+
+// Lazy-load the scalping workspace (UI plan §3: each workspace loads only when opened).
+const ScalpingWorkspace = lazy(() => import("./components/scalping/ScalpingWorkspace"));
 
 import { TradingStrategy, MarketTicker, ExecutionLog, TradeOrder, RunnerMetrics, StrategyPnL, QueueMatrixData, formatTimeframe } from "./types";
 import { getLedgerCurrency, getCurrencySymbol } from "./lib/symbolNormalizer";
 import { safeFetchJson, safeMutation, DashboardInitResponse } from "./lib/api";
+import { fetchCached } from "./lib/realtimeCache";
 import MetricsPanel from "./components/MetricsPanel";
 import TerminalPanel from "./components/TerminalPanel";
 import StrategyEditor from "./components/StrategyEditor";
@@ -38,10 +42,10 @@ import { WalletsPanel } from "./components/quant/WalletsPanel";
 
 export default function App() {
   // Page Navigation State
-  const [activePage, setActivePage] = useState<'overview' | 'health' | 'regime' | 'execution' | 'wallets' | 'orchestrator' | 'backtesting' | 'qjbacktest' | 'arena' | 'genetic' | 'queues' | 'ledgers' | 'datalake' | 'analyst' | 'onnx' | 'jev'>(() => {
+  const [activePage, setActivePage] = useState<'overview' | 'scalp' | 'health' | 'regime' | 'execution' | 'wallets' | 'orchestrator' | 'backtesting' | 'qjbacktest' | 'arena' | 'genetic' | 'queues' | 'ledgers' | 'datalake' | 'analyst' | 'onnx' | 'jev'>(() => {
     if (typeof window === 'undefined') return 'overview';
     const requested = new URLSearchParams(window.location.search).get('page') || window.location.hash.replace('#', '');
-    const allowed = ['overview', 'health', 'regime', 'execution', 'wallets', 'orchestrator', 'backtesting', 'qjbacktest', 'arena', 'genetic', 'queues', 'ledgers', 'datalake', 'analyst', 'onnx', 'jev'];
+    const allowed = ['overview', 'scalp', 'health', 'regime', 'execution', 'wallets', 'orchestrator', 'backtesting', 'qjbacktest', 'arena', 'genetic', 'queues', 'ledgers', 'datalake', 'analyst', 'onnx', 'jev'];
     return allowed.includes(requested) ? (requested as any) : 'overview';
   });
 
@@ -111,7 +115,21 @@ export default function App() {
       fetchKrakenStatus();
     }, 6000);
 
-    return () => clearInterval(interval);
+    // 4. Returning to the tab triggers exactly one revalidation pass (UI plan §3).
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        fetchTickers();
+        fetchLogsAndMetrics();
+        fetchQueueMatrices();
+        fetchKrakenStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   const fetchDashboardInit = async () => {
@@ -123,12 +141,13 @@ export default function App() {
   };
 
   const fetchKrakenStatus = async () => {
-    const data = await safeFetchJson<{
+    // Shared cache key: the scalping workspace reads the same resource (no duplicate polls).
+    const data = await fetchCached<{
       connected: boolean;
       hasCredentials: boolean;
       paperTrading: boolean;
       mode: string;
-    }>("/api/kraken/status");
+    }>("kraken-status", "/api/kraken/status", { staleMs: 5000 });
     if (data) {
       setIsPaperTrading(data.paperTrading);
       setHasKrakenKeys(data.hasCredentials);
@@ -192,20 +211,21 @@ export default function App() {
   };
 
   const fetchTickers = async () => {
-    const data = await safeFetchJson<MarketTicker[]>("/api/market-data");
+    // Shared cache key with the scalping workspace: one request per resource, deduped.
+    const data = await fetchCached<MarketTicker[]>("market-data", "/api/market-data", { staleMs: 4000 });
     if (data) {
       setTickers(data);
     }
   };
 
   const fetchLogsAndMetrics = useCallback(async () => {
-    const data = await safeFetchJson<{
+    const data = await fetchCached<{
       logs: ExecutionLog[];
       metrics: RunnerMetrics;
       orders: TradeOrder[];
       balances: Record<string, number>;
       strategyPnL?: StrategyPnL[];
-    }>("/api/logs");
+    }>("logs", "/api/logs", { staleMs: 4000 });
 
     if (data) {
       setLogs(data.logs || []);
@@ -430,6 +450,23 @@ export default function App() {
             >
               <LayoutDashboard className="w-3.5 h-3.5 text-emerald-400" />
               <span>Overview</span>
+            </button>
+
+            <button
+              id="nav-tab-scalp"
+              onClick={() => setActivePage('scalp')}
+              className={`flex items-center space-x-2 px-3.5 py-1.5 rounded-md text-xs font-mono font-medium transition-all ${
+                activePage === 'scalp'
+                  ? 'bg-sky-950/80 text-sky-200 shadow-sm border border-sky-600/70'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900/60'
+              }`}
+              title="Futures-/Perpetual-Scalping Workspace (Phase 1, Paper-Modus)"
+            >
+              <Crosshair className="w-3.5 h-3.5 text-sky-400" />
+              <span>Scalping</span>
+              <span className="bg-sky-900/70 text-sky-200 border border-sky-700/70 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
+                Paper
+              </span>
             </button>
 
             <button
@@ -1154,6 +1191,33 @@ export default function App() {
               </div>
 
 
+            </motion.div>
+          ) : activePage === 'scalp' ? (
+            /* ======================================================== */
+            /* PAGE: SCALPING WORKSPACE (FUTURES/PERP, PHASE 1, PAPER)   */
+            /* ======================================================== */
+            <motion.div
+              key="scalp-page"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.18 }}
+            >
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center h-64 text-zinc-500 text-xs font-mono gap-2">
+                    <span className="w-3 h-3 rounded-full bg-sky-500 animate-ping" />
+                    Lade Scalping Workspace…
+                  </div>
+                }
+              >
+                <ScalpingWorkspace
+                  isPaperTrading={isPaperTrading}
+                  hasCredentials={hasKrakenKeys}
+                  defaultPair={activePair}
+                  onOrdersChanged={fetchLogsAndMetrics}
+                />
+              </Suspense>
             </motion.div>
           ) : activePage === 'health' ? (
             /* ======================================================== */

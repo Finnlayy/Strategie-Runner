@@ -800,13 +800,13 @@ export default function MetricsPanel({
               <div className="flex justify-between text-zinc-400">
                 <span>Total Collateral:</span>
                 <span className="text-purple-300 font-bold">
-                  ${(proData?.totalCollateralUSD || 25000).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {(proData?.totalCollateralUSD ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
               <div className="flex justify-between text-zinc-400">
                 <span>Free Margin:</span>
                 <span className="text-emerald-400 font-bold">
-                  ${(proData?.freeMarginUSD || 21500).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {(proData?.freeMarginUSD ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </span>
               </div>
               <div className="flex justify-between text-zinc-400">
@@ -820,22 +820,22 @@ export default function MetricsPanel({
             {/* Pro Active Positions List */}
             {proData?.positions && proData.positions.length > 0 ? (
               proData.positions.map((p: any) => {
-                const isPos = p.unrealizedPnLUSD >= 0;
+                const isPos = (p.unrealizedPnLUSD ?? 0) >= 0;
                 return (
                   <div key={p.id} className="p-2 rounded bg-zinc-950/60 border border-zinc-800 text-[11px] space-y-1">
                     <div className="flex justify-between items-center">
                       <div className="flex items-center space-x-1.5">
                         <span className={`w-1.5 h-1.5 rounded-full ${p.type === 'long' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
                         <span className="font-bold text-white">{p.pair}</span>
-                        <span className="text-[9px] px-1 rounded bg-zinc-800 text-zinc-300">{p.leverage}x</span>
+                        <span className="text-[9px] px-1 rounded bg-zinc-800 text-zinc-300">{p.leverage ?? 'n/a'}x</span>
                       </div>
-                      <span className={`font-bold ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isPos ? '+' : ''}${p.unrealizedPnLUSD.toFixed(2)}
+                      <span className={`font-bold ${p.unrealizedPnLUSD === null ? 'text-zinc-500' : isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {p.unrealizedPnLUSD === null ? 'n/a' : `${isPos ? '+' : ''}$${p.unrealizedPnLUSD.toFixed(2)}`}
                       </span>
                     </div>
                     <div className="flex justify-between text-[10px] text-zinc-400">
                       <span>Size: {p.size} ({p.type.toUpperCase()})</span>
-                      <span>Mark: ${p.markPrice.toLocaleString()}</span>
+                      <span>Mark: {p.markPrice === null || p.markPrice === undefined ? 'n/a' : `$${p.markPrice.toLocaleString()}`}</span>
                     </div>
                   </div>
                 );

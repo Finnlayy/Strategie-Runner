@@ -1771,24 +1771,36 @@ async function executeKrakenTrade(
   type: 'buy' | 'sell',
   rawAmount: number,
   pair: string,
-  onnxInference?: OnnxInferenceResult
-) {
+  onnxInference?: OnnxInferenceResult,
+  // UI plan Phase 1: optional explicit paper fill price (slippage/limit simulation).
+  fillPriceOverride?: number,
+  // UI plan Phase 0/1: when true the trade is forced onto the paper ledger regardless
+  // of the global mode flag. Used by the paper-only scalping order ticket.
+  forcePaper?: boolean
+): Promise<{ ok: boolean; reason?: string; order?: TradeOrder }> {
   const ticker = tickers[pair];
-  if (!ticker) return;
+  if (!ticker) {
+    return { ok: false, reason: `Kein Ticker für ${pair} verfügbar — Order nicht ausgeführt.` };
+  }
 
   const minInfo = getKrakenMinimumOrderVolume(pair);
   // Ensure order volume satisfies Kraken exchange minimum requirement (ordermin in base currency tokens)
   const amount = (rawAmount < minInfo.ordermin) ? minInfo.ordermin : rawAmount;
 
-  const price = ticker.price;
-  const total = Number((price * amount).toFixed(2));
   const baseAsset = pair.split('/')[0];
   const strat = strategies.find(s => s.id === strategyId);
   const strategyName = strat ? strat.name : "Custom Strategy";
 
   // The strategy determines its own execution mode independently!
   // If started in paper mode, remains paper mode; if started in live mode, remains live mode.
-  const isPaper = strat?.executionMode ? (strat.executionMode === 'paper') : isKrakenPaperTrading();
+  const isPaper = forcePaper === true
+    ? true
+    : (strat?.executionMode ? (strat.executionMode === 'paper') : isKrakenPaperTrading());
+
+  // Explicit fill prices are only honoured on the paper ledger (live always routes
+  // market orders through the exchange pricing path).
+  const price = (isPaper && fillPriceOverride && fillPriceOverride > 0) ? fillPriceOverride : ticker.price;
+  const total = Number((price * amount).toFixed(2));
   const automationLevel = isPaper ? 2 : 4;
   const queueLabel = isPaper ? "Paper Queue (Level 2)" : "Live Queue (Level 4)";
 
@@ -1797,7 +1809,10 @@ async function executeKrakenTrade(
     if (type === 'buy') {
       if ((paperBalances.USD || 0) < total) {
         addLog('warn', `[Executor Level 2 Paper] Insufficient USD paper funds to execute BUY order for ${amount} ${baseAsset} (Required: $${total} USD, Available: $${(paperBalances.USD || 0).toFixed(2)} USD)`, strategyId);
-        return;
+        return {
+          ok: false,
+          reason: `Unzureichende Paper-USD: benötigt $${total.toFixed(2)}, verfügbar $${(paperBalances.USD || 0).toFixed(2)}.`
+        };
       }
       paperBalances.USD -= total;
       paperBalances[baseAsset] = (paperBalances[baseAsset] || 0) + amount;
@@ -1805,7 +1820,10 @@ async function executeKrakenTrade(
       const currentAssetBalance = paperBalances[baseAsset] || 0;
       if (currentAssetBalance < amount) {
         addLog('warn', `[Executor Level 2 Paper] Insufficient ${baseAsset} paper funds to execute SELL order (Required: ${amount} ${baseAsset}, Available: ${currentAssetBalance.toFixed(4)} ${baseAsset})`, strategyId);
-        return;
+        return {
+          ok: false,
+          reason: `Unzureichende ${baseAsset}-Paper-Bestände: benötigt ${amount}, verfügbar ${currentAssetBalance.toFixed(4)}.`
+        };
       }
       paperBalances.USD = (paperBalances.USD || 0) + total;
       paperBalances[baseAsset] = currentAssetBalance - amount;
@@ -2005,6 +2023,7 @@ async function executeKrakenTrade(
 
   // Synchronize state and P&L to persistent manifest
   saveStrategyManifest();
+  return { ok: true, order: newOrder };
 }
 
 
@@ -2550,14 +2569,37 @@ app.post("/api/run", (req: Request, res: Response) => {
 });
 
 // POST Immediate strategy trade execution (Simulate or manual test execution on chart)
+// Client order ids already processed (UI plan Phase 0.5: duplicate-order protection).
+const seenClientOrderIds = new Set<string>();
+
 app.post("/api/strategy/execute-trade", async (req: Request, res: Response) => {
   try {
-    const { strategyId, type = 'buy', amount, pair } = req.body;
+    const { strategyId, type = 'buy', amount, pair, priceOverride, executionMode, clientOrderId } = req.body;
     const strat = strategies.find(s => s.id === strategyId);
     if (!strat && strategyId !== 'manual') {
       res.status(404).json({ error: "Strategy not found" });
       return;
     }
+
+    // Reject duplicate submissions carrying the same client order id.
+    if (clientOrderId !== undefined && clientOrderId !== null && String(clientOrderId).trim() !== "") {
+      const cid = String(clientOrderId);
+      if (seenClientOrderIds.has(cid)) {
+        res.status(409).json({ error: "Duplicate clientOrderId — this order was already processed", clientOrderId: cid });
+        return;
+      }
+      seenClientOrderIds.add(cid);
+      if (seenClientOrderIds.size > 500) {
+        const oldest = seenClientOrderIds.values().next().value;
+        if (oldest) seenClientOrderIds.delete(oldest);
+      }
+    }
+
+    // Paper-only guard used by the scalping ticket: executionMode 'paper' forces the
+    // paper ledger even when the global mode flag is live.
+    const forcePaper = executionMode === 'paper';
+    const fillPrice = Number(priceOverride);
+    const parsedFillPrice = Number.isFinite(fillPrice) && fillPrice > 0 ? fillPrice : undefined;
     const targetPair = pair || strat?.assetPair || "BTC/USD";
     const tradeAmount = amount !== undefined ? Number(amount) : Number(strat?.parameters?.tradeAmount || 0.05);
 
@@ -2576,9 +2618,21 @@ app.post("/api/strategy/execute-trade", async (req: Request, res: Response) => {
       };
     }
 
-    await executeKrakenTrade(strategyId || "manual", type === 'sell' ? 'sell' : 'buy', tradeAmount, targetPair, onnxInf);
-    const newestOrder = orders[0];
-    res.json({ success: true, order: newestOrder });
+    const execResult = await executeKrakenTrade(
+      strategyId || "manual",
+      type === 'sell' ? 'sell' : 'buy',
+      tradeAmount,
+      targetPair,
+      onnxInf,
+      parsedFillPrice,
+      forcePaper
+    );
+    if (!execResult.ok) {
+      // Never report success for an order the executor rejected or skipped.
+      res.status(409).json({ error: execResult.reason || "Order nicht ausgeführt." });
+      return;
+    }
+    res.json({ success: true, order: execResult.order || orders[0] });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Failed to execute trade" });
   }
@@ -2835,19 +2889,53 @@ function computeKrakenSpotLedger(overrideMode?: 'paper' | 'live') {
     a.portfolioPercentage = totalValueUSD > 0 ? Number(((a.totalValueUSD / totalValueUSD) * 100).toFixed(1)) : 0;
   });
 
+  // 24h change derived from the per-asset ticker changes we actually hold — no fixed estimate.
+  const cryptoAssets = assets.filter(a => a.type === 'crypto');
+  const weightedChangePercent = cryptoValueUSD > 0
+    ? cryptoAssets.reduce((sum, a) => sum + (a.change24h || 0) * a.totalValueUSD, 0) / cryptoValueUSD
+    : 0;
+
   return {
+    source: isPaper ? "paper-balances" : "kraken:balances",
+    receivedAt: new Date().toISOString(),
+    isSynthetic: isPaper,
+    dataQuality: isPaper ? "demo" : "live",
     totalValueUSD: Number(totalValueUSD.toFixed(2)),
     freeCashUSD: Number(freeCashUSD.toFixed(2)),
     cryptoValueUSD: Number(cryptoValueUSD.toFixed(2)),
-    change24hUSD: Number((cryptoValueUSD * 0.015).toFixed(2)),
-    change24hPercent: 1.5,
+    change24hUSD: Number(((cryptoValueUSD * weightedChangePercent) / 100).toFixed(2)),
+    change24hPercent: Number(weightedChangePercent.toFixed(2)),
     assets
   };
+}
+
+// --- Derivatives data honesty (UI plan Phase 0: docs/PLAN-UI-FUTURES-PERPETUAL-SCALPING) ---
+// Capability flags stay conservative: nothing is advertised as supported until the Kraken
+// product scope available with the configured credentials has actually been verified.
+const KRAKEN_DERIVATIVES_CAPABILITIES = {
+  spotMarginPositions: true,        // /0/private/OpenPositions returns spot/margin positions
+  perpetualContracts: false,        // not verified against Kraken Futures/Perp endpoints yet
+  orderbookFeed: false,             // no confirmed orderbook/depth feed in this repo
+  fundingRateFeed: false,           // funding is not read from the exchange
+  exchangeLiquidationPrice: false,  // OpenPositions does not return an authentic liquidation price
+  note: "Unverified until Kraken product scope is confirmed (UI plan Phase 0.1)."
+};
+
+interface KrakenProLedgerMeta {
+  mode: "paper" | "live";
+  source: string;
+  receivedAt: string;
+  isStale: boolean;
+  isSynthetic: boolean;
+  dataQuality: "live" | "demo" | "unavailable" | "error";
+  error?: string;
+  capabilities: typeof KRAKEN_DERIVATIVES_CAPABILITIES;
 }
 
 async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
   const isPaper = overrideMode ? overrideMode === 'paper' : isKrakenPaperTrading();
   const hasCreds = hasKrakenCredentials();
+  const receivedAt = new Date().toISOString();
 
   let livePositions: Array<any> = [];
   let collateralUSD = 0;
@@ -2856,62 +2944,108 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
   let marginLevelPercent = 100;
   let totalUnrealized = 0;
 
-  if (hasCreds && !isPaper) {
-    try {
-      const [posRes, tbRes] = await Promise.all([
-        callKrakenPrivate("/0/private/OpenPositions", {}),
-        callKrakenPrivate("/0/private/TradeBalance", { asset: "ZUSD" })
-      ]);
+  let source = "kraken:OpenPositions+TradeBalance";
+  let dataQuality: KrakenProLedgerMeta["dataQuality"] = isPaper ? "demo" : "live";
+  let ledgerError: string | undefined;
 
-      if (tbRes.result) {
-        collateralUSD = parseFloat(tbRes.result.eb || tbRes.result.tb || "0");
-        freeMarginUSD = parseFloat(tbRes.result.mf || "0");
-        usedMarginUSD = parseFloat(tbRes.result.m || "0");
-        marginLevelPercent = parseFloat(tbRes.result.ml || "100");
-        totalUnrealized = parseFloat(tbRes.result.n || "0");
-      }
+  if (!isPaper) {
+    // LIVE MODE: only exchange-derived data. Never fall back to sample positions.
+    source = hasCreds ? "kraken:OpenPositions+TradeBalance" : "none";
+    if (!hasCreds) {
+      dataQuality = "unavailable";
+      ledgerError = "Kraken API credentials not configured - live position data unavailable.";
+    } else {
+      try {
+        const [posRes, tbRes] = await Promise.all([
+          callKrakenPrivate("/0/private/OpenPositions", {}),
+          callKrakenPrivate("/0/private/TradeBalance", { asset: "ZUSD" })
+        ]);
 
-      if (posRes.result && typeof posRes.result === 'object') {
-        for (const [txid, pos] of Object.entries(posRes.result as Record<string, any>)) {
-          const pair = pos.pair || "BTC/USD";
-          const type = (pos.type || 'buy').toLowerCase() === 'buy' ? 'long' : 'short';
-          const size = parseFloat(pos.vol || "0");
-          const cost = parseFloat(pos.cost || "0");
-          const margin = parseFloat(pos.margin || "0");
-          const entryPrice = parseFloat(pos.cost || "0") / (size || 1);
-          const currentPrice = tickers[pair]?.price || entryPrice;
-          const unPnL = type === 'long' ? (currentPrice - entryPrice) * size : (entryPrice - currentPrice) * size;
-          const unPnLPct = cost > 0 ? (unPnL / cost) * 100 : 0;
-          const leverage = margin > 0 ? Math.round(cost / margin) : 5;
-          const liqPrice = type === 'long' ? entryPrice * (1 - (1 / leverage) * 0.85) : entryPrice * (1 + (1 / leverage) * 0.85);
-
-          livePositions.push({
-            id: txid,
-            pair,
-            type,
-            contractType: 'margin',
-            size,
-            notionalValueUSD: Number((size * currentPrice).toFixed(2)),
-            leverage,
-            entryPrice: Number(entryPrice.toFixed(2)),
-            markPrice: Number(currentPrice.toFixed(2)),
-            liquidationPrice: Number(liqPrice.toFixed(2)),
-            collateralUSD: Number(margin.toFixed(2)),
-            marginRequirementUSD: Number((margin * 0.5).toFixed(2)),
-            unrealizedPnLUSD: Number(unPnL.toFixed(2)),
-            unrealizedPnLPercent: Number(unPnLPct.toFixed(2)),
-            fundingRate: 0.0001,
-            status: 'open'
-          });
+        if (tbRes.result) {
+          collateralUSD = parseFloat(tbRes.result.eb || tbRes.result.tb || "0") || 0;
+          freeMarginUSD = parseFloat(tbRes.result.mf || "0") || 0;
+          usedMarginUSD = parseFloat(tbRes.result.m || "0") || 0;
+          marginLevelPercent = parseFloat(tbRes.result.ml || "100") || 100;
+          totalUnrealized = parseFloat(tbRes.result.n || "0") || 0;
         }
+
+        if (posRes.result && typeof posRes.result === 'object') {
+          for (const [txid, pos] of Object.entries(posRes.result as Record<string, any>)) {
+            const pair = pos.pair || "BTC/USD";
+            const type = (pos.type || 'buy').toLowerCase() === 'buy' ? 'long' : 'short';
+            const size = parseFloat(pos.vol || "0") || 0;
+            const cost = parseFloat(pos.cost || "0") || 0;
+            const margin = parseFloat(pos.margin || "0") || 0;
+            const entryPrice = size > 0 ? cost / size : 0;
+
+            // Mark price: prefer the exchange-provided position value (value/vol),
+            // fall back to the Kraken ticker. Never invent a price when both are missing.
+            const exchangeValue = parseFloat(pos.value || "0") || 0;
+            const tickerPrice = tickers[pair]?.price;
+            let markPrice: number | null = null;
+            let markPriceSource = "unavailable";
+            if (size > 0 && exchangeValue > 0) {
+              markPrice = exchangeValue / size;
+              markPriceSource = "kraken:OpenPositions.value";
+            } else if (Number.isFinite(tickerPrice) && (tickerPrice as number) > 0) {
+              markPrice = tickerPrice as number;
+              markPriceSource = "kraken_ticker";
+            }
+
+            // Net P&L: prefer the exchange-provided `net`, compute from mark price otherwise.
+            const exchangeNet = parseFloat(pos.net || "");
+            let unPnL: number | null = null;
+            if (Number.isFinite(exchangeNet)) {
+              unPnL = exchangeNet;
+            } else if (markPrice !== null && size > 0) {
+              unPnL = type === 'long'
+                ? (markPrice - entryPrice) * size
+                : (entryPrice - markPrice) * size;
+            }
+            const unPnLPct = unPnL !== null && cost > 0 ? (unPnL / cost) * 100 : null;
+            const leverage = margin > 0 && cost > 0 ? Math.round(cost / margin) : null;
+
+            livePositions.push({
+              id: txid,
+              pair,
+              type,
+              contractType: 'margin',
+              size,
+              notionalValueUSD: markPrice !== null ? Number((size * markPrice).toFixed(2)) : null,
+              leverage,
+              entryPrice: Number(entryPrice.toFixed(2)),
+              markPrice: markPrice !== null ? Number(markPrice.toFixed(2)) : null,
+              markPriceSource,
+              // The exchange does not expose a liquidation price via OpenPositions:
+              // report unknown instead of a heuristic estimate.
+              liquidationPrice: null,
+              liquidationSource: "unavailable",
+              // Funding is not read from the exchange (no confirmed funding feed).
+              fundingRate: null,
+              fundingSource: "unavailable",
+              collateralUSD: Number(margin.toFixed(2)),
+              marginRequirementUSD: Number((margin * 0.5).toFixed(2)),
+              unrealizedPnLUSD: unPnL !== null ? Number(unPnL.toFixed(2)) : null,
+              unrealizedPnLPercent: unPnLPct !== null ? Number(unPnLPct.toFixed(2)) : null,
+              isSynthetic: false,
+              dataQuality: markPrice !== null ? "live" : "partial",
+              status: 'open'
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error("Error querying Kraken live Pro/Futures positions:", err);
+        dataQuality = "error";
+        ledgerError = `Kraken position query failed: ${err?.message || err}`;
       }
-    } catch (err) {
-      console.error("Error querying Kraken live Pro/Futures positions:", err);
     }
+  } else {
+    // PAPER MODE: explicit demo fixture, clearly flagged as synthetic below.
+    source = "paper-simulator";
+    dataQuality = "demo";
   }
 
-  // If paper mode or no live positions currently open on exchange
-  if (livePositions.length === 0) {
+  if (isPaper) {
     const btcPrice = tickers["BTC/USD"]?.price || 69270;
     const ethPrice = tickers["ETH/USD"]?.price || 2253;
     const solPrice = tickers["SOL/USD"]?.price || 84.75;
@@ -2927,12 +3061,17 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
         leverage: 10,
         entryPrice: Number((btcPrice * 0.988).toFixed(2)),
         markPrice: Number(btcPrice.toFixed(2)),
+        markPriceSource: "demo-fixture",
         liquidationPrice: Number((btcPrice * 0.988 * 0.91).toFixed(2)),
+        liquidationSource: "demo-model",
         collateralUSD: Number(((0.25 * btcPrice) / 10).toFixed(2)),
         marginRequirementUSD: Number(((0.25 * btcPrice) / 20).toFixed(2)),
         unrealizedPnLUSD: Number((0.25 * (btcPrice - (btcPrice * 0.988))).toFixed(2)),
         unrealizedPnLPercent: Number((((btcPrice - (btcPrice * 0.988)) / (btcPrice * 0.988)) * 10 * 100).toFixed(2)),
         fundingRate: 0.00012,
+        fundingSource: "demo-fixture",
+        isSynthetic: true,
+        dataQuality: "demo",
         status: "open"
       },
       {
@@ -2945,12 +3084,17 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
         leverage: 5,
         entryPrice: Number((ethPrice * 1.015).toFixed(2)),
         markPrice: Number(ethPrice.toFixed(2)),
+        markPriceSource: "demo-fixture",
         liquidationPrice: Number((ethPrice * 1.015 * 1.18).toFixed(2)),
+        liquidationSource: "demo-model",
         collateralUSD: Number(((2.50 * ethPrice) / 5).toFixed(2)),
         marginRequirementUSD: Number(((2.50 * ethPrice) / 10).toFixed(2)),
         unrealizedPnLUSD: Number((2.50 * ((ethPrice * 1.015) - ethPrice)).toFixed(2)),
         unrealizedPnLPercent: Number(((((ethPrice * 1.015) - ethPrice) / (ethPrice * 1.015)) * 5 * 100).toFixed(2)),
         fundingRate: -0.00004,
+        fundingSource: "demo-fixture",
+        isSynthetic: true,
+        dataQuality: "demo",
         status: "open"
       },
       {
@@ -2963,12 +3107,17 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
         leverage: 3,
         entryPrice: Number((solPrice * 0.975).toFixed(2)),
         markPrice: Number(solPrice.toFixed(2)),
+        markPriceSource: "demo-fixture",
         liquidationPrice: Number((solPrice * 0.975 * 0.70).toFixed(2)),
+        liquidationSource: "demo-model",
         collateralUSD: Number(((15.00 * solPrice) / 3).toFixed(2)),
         marginRequirementUSD: Number(((15.00 * solPrice) / 6).toFixed(2)),
         unrealizedPnLUSD: Number((15.00 * (solPrice - (solPrice * 0.975))).toFixed(2)),
         unrealizedPnLPercent: Number((((solPrice - (solPrice * 0.975)) / (solPrice * 0.975)) * 3 * 100).toFixed(2)),
         fundingRate: 0.00008,
+        fundingSource: "demo-fixture",
+        isSynthetic: true,
+        dataQuality: "demo",
         status: "open"
       }
     ];
@@ -2979,7 +3128,19 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
     const totalUnrealizedPnL = Number(paperPositions.reduce((acc, p) => acc + p.unrealizedPnLUSD, 0).toFixed(2));
     const totalNotional = paperPositions.reduce((acc, p) => acc + p.notionalValueUSD, 0);
 
+    const meta: KrakenProLedgerMeta = {
+      mode: "paper",
+      source,
+      receivedAt,
+      isStale: false,
+      isSynthetic: true,
+      dataQuality: "demo",
+      error: ledgerError,
+      capabilities: KRAKEN_DERIVATIVES_CAPABILITIES
+    };
+
     return {
+      ...meta,
       totalCollateralUSD: totalCollateral,
       freeMarginUSD: Number(freeMargin.toFixed(2)),
       usedMarginUSD: Number(usedMargin.toFixed(2)),
@@ -2991,14 +3152,31 @@ async function computeKrakenProLedger(overrideMode?: 'paper' | 'live') {
     };
   }
 
+  // LIVE return: exchange data only. An empty positions array is a real answer.
+  const liveNotional = livePositions.reduce(
+    (acc, p) => acc + (typeof p.notionalValueUSD === 'number' ? p.notionalValueUSD : 0),
+    0
+  );
+  const liveMeta: KrakenProLedgerMeta = {
+    mode: "live",
+    source,
+    receivedAt,
+    isStale: false,
+    isSynthetic: false,
+    dataQuality,
+    error: ledgerError,
+    capabilities: KRAKEN_DERIVATIVES_CAPABILITIES
+  };
+
   return {
+    ...liveMeta,
     totalCollateralUSD: Number(collateralUSD.toFixed(2)),
     freeMarginUSD: Number(freeMarginUSD.toFixed(2)),
     usedMarginUSD: Number(usedMarginUSD.toFixed(2)),
     marginLevelPercent: Number(marginLevelPercent.toFixed(1)),
     totalUnrealizedPnL: Number(totalUnrealized.toFixed(2)),
     unrealizedPnLPercent: collateralUSD > 0 ? Number(((totalUnrealized / collateralUSD) * 100).toFixed(2)) : 0,
-    effectiveLeverage: collateralUSD > 0 ? Number(((usedMarginUSD * 5) / collateralUSD).toFixed(2)) : 1,
+    effectiveLeverage: collateralUSD > 0 && liveNotional > 0 ? Number((liveNotional / collateralUSD).toFixed(2)) : 0,
     positions: livePositions
   };
 }
@@ -3016,6 +3194,13 @@ app.get("/api/kraken/ledgers", async (req: Request, res: Response) => {
       mode: mode,
       hasCredentials: hasCreds,
       lastSync: new Date().toISOString(),
+      receivedAt: new Date().toISOString(),
+      // Provenance + data-quality envelope so the UI can distinguish live, demo,
+      // unavailable and error states instead of presenting everything as exchange truth.
+      source: { spot: (spot as any).source, pro: (pro as any).source },
+      dataQuality: { spot: (spot as any).dataQuality, pro: (pro as any).dataQuality },
+      isSynthetic: { spot: (spot as any).isSynthetic, pro: (pro as any).isSynthetic },
+      capabilities: (pro as any).capabilities,
       spot,
       pro
     });
