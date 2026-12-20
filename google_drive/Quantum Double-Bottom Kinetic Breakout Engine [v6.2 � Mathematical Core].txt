@@ -1,0 +1,636 @@
+//@version=6
+strategy(
+     title = "Quantum Double-Bottom Kinetic Breakout Engine [v6.2 – Mathematical Core]",
+     shorttitle = "QDB-KBE-v6.2",
+     overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.fixed,
+     pyramiding = 0,
+     process_orders_on_close = false,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.05
+ )
+
+// ============================================================================
+// SEKTION 1: MATHEMATISCHE DATENTYPEN (UDTs), ENUMS & KONFIGURATION
+// ============================================================================
+// [AUDIT S-01 / S-03]: Strikte Typisierung, String-Enums für v6-Kompatibilität,
+// klare Trennung von Konfigurations-, Statistik-, Vektor- und Ausführungszuständen.
+
+enum PatternPhase
+    IDLE      = "Idle"
+    FIRST_LOW = "First Low"
+    ARMED     = "Armed"
+
+enum RegimeState
+    COMPRESSION = "Volatility Compression"
+    EXPANSION   = "Kinetic Expansion"
+    TRENDING    = "Directional Trend"
+    EXHAUSTION  = "Mean-Reversion Exhaustion"
+
+enum DashPos
+    TOP_RIGHT    = "Oben Rechts"
+    BOTTOM_RIGHT = "Unten Rechts"
+    TOP_LEFT     = "Oben Links"
+    BOTTOM_LEFT  = "Unten Links"
+
+type SpectralMetrics
+    float logReturn
+    float meanReturn
+    float stdReturn
+    float zScorePrice
+    float zScoreVolume
+    float hurstProxy
+    float efficiencyRatio
+    float phaseCosine
+
+type DoubleBottomGeometry
+    PatternPhase phase
+    float        bottom1
+    int          bottom1Bar
+    float        middleHigh
+    int          middleHighBar
+    float        bottom2
+    int          bottom2Bar
+    float        symmetryScore
+    float        depthAtrRatio
+    float        necklineSlope
+    float        harmonicRatio
+
+type RiskTelemetry
+    float accountEquity
+    float kellyFraction
+    float effectiveRiskPct
+    float volatilityScalar
+    float riskAmount
+    float riskPerUnit
+    float calculatedQty
+
+type TradeExecutionState
+    float entryPrice
+    int   entryBar
+    float slLevel
+    float initialSlLevel
+    float tp1Level
+    float tp2Level
+    float highestSinceEntry
+    float lowestSinceEntry
+    float maxFavorableExcursion
+    float maxAdverseExcursion
+    bool  tp1Hit
+    int   trailUpdates
+
+// --- 1.1 Inputs: Kapitalallokation & Fractional Sizing ---
+string grpRisk = "1. Kapitalallokation & Fractional Sizing"
+float baseRiskPercent   = input.float(2.0,   "Basis-Risiko pro Trade (% Equity)", minval = 0.1, maxval = 50.0, step = 0.1, group = grpRisk)
+bool  useVolScaling     = input.bool(true,   "Inverse Volatilitäts-Skalierung aktivieren", group = grpRisk)
+bool  useKellyCap       = input.bool(true,   "Dynamisches Fractional-Kelly-Cap aktivieren", group = grpRisk)
+float kellyMultiplier   = input.float(0.35,  "Kelly-Fraktion (0.1 - 1.0)", minval = 0.1, maxval = 1.0, step = 0.05, group = grpRisk)
+float qtyStepSize       = input.float(0.001, "Minimale Order-Schrittgröße (Crypto/Fractional)", minval = 0.000001, step = 0.001, group = grpRisk)
+float slAtrBuffer       = input.float(0.65,  "Initial SL ATR-Puffer unter Tief 2", minval = 0.1, maxval = 3.0, step = 0.05, group = grpRisk)
+float tp1RMultiple      = input.float(1.15,  "TP1 R-Multiplikator (50% Teil-Exit)", minval = 0.3, maxval = 5.0, step = 0.05, group = grpRisk)
+float tp2RMultiple      = input.float(2.40,  "TP2 R-Multiplikator (Restposition)", minval = 0.8, maxval = 10.0, step = 0.1, group = grpRisk)
+
+// --- 1.2 Inputs: Harmonische Double-Bottom-Geometrie ---
+string grpGeom = "2. Harmonische Double-Bottom-Geometrie"
+int   pivotLeftBars     = input.int(4,     "Pivot Left Lookback", minval = 2, maxval = 20, group = grpGeom)
+int   pivotRightBars    = input.int(4,     "Pivot Right Confirmation", minval = 2, maxval = 20, group = grpGeom)
+float maxBottomDiffPct  = input.float(1.65,  "Max. Abweichung Tief 1 vs. Tief 2 (%)", minval = 0.2, maxval = 6.0, step = 0.05, group = grpGeom) / 100.0
+float minDepthAtr       = input.float(0.85,  "Min. Muster-Höhe (Neckline - Tief) in ATR", minval = 0.2, maxval = 5.0, step = 0.05, group = grpGeom)
+int   minPatternBars    = input.int(6,     "Min. Bars zwischen Tief 1 und Tief 2", minval = 3, maxval = 50, group = grpGeom)
+int   maxPatternBars    = input.int(72,    "Max. Bars bis Muster-Abschluss", minval = 15, maxval = 250, group = grpGeom)
+float minSymmetryScore  = input.float(0.55,  "Min. Geometrischer Symmetrie-Score (0-1)", minval = 0.1, maxval = 0.99, step = 0.05, group = grpGeom)
+
+// --- 1.3 Inputs: Spektrale Mathematik & Multi-Timeframe-Filter ---
+string grpMath = "3. Spektrale Mathematik & Regime-Filter"
+int   statWindow        = input.int(34,    "Statistisches Rollfenster (Log-Returns / Z-Score)", minval = 10, maxval = 200, group = grpMath)
+int   erLength          = input.int(14,    "Kaufman Efficiency Ratio Periode", minval = 5, maxval = 100, group = grpMath)
+float minBreakoutZVol   = input.float(0.25,  "Min. Volumen Z-Score bei Breakout", minval = -2.0, maxval = 5.0, step = 0.05, group = grpMath)
+float minEfficiency     = input.float(0.18,  "Min. Kinetische Effizienz-Ratio (0-1)", minval = 0.0, maxval = 0.9, step = 0.02, group = grpMath)
+bool  useHtfRegime      = input.bool(true,   "HTF EMA-89 / Slope Regime-Filter", group = grpMath)
+bool  allowReversalBelowHtf = input.bool(true, "Reversal unter HTF EMA erlauben, wenn HTF-Slope dreht", group = grpMath)
+
+// --- 1.4 Inputs: Adaptives Chandelier & Trailing Management ---
+string grpTrail = "4. Adaptives Chandelier & Trailing"
+int   atrPeriod         = input.int(14,    "ATR-Periode", minval = 2, maxval = 100, group = grpTrail)
+bool  useChandelier     = input.bool(true,  "Chandelier Trailing Stop nach TP1", group = grpTrail)
+float chandelierAtrMult = input.float(2.1,   "Basis Chandelier ATR-Multiplikator", minval = 0.5, maxval = 6.0, step = 0.1, group = grpTrail)
+bool  adaptiveChandelier = input.bool(true, "Chandelier an Efficiency Ratio anpassen", group = grpTrail)
+
+// --- 1.5 Inputs: Visualisierung, Alerts & Telemetry HUD ---
+string grpVis = "5. Visualisierung, Alerts & Telemetry HUD"
+bool    showHud         = input.bool(true,  "Performance Telemetry HUD anzeigen", group = grpVis)
+DashPos hudPosition     = input.enum(DashPos.TOP_RIGHT, "HUD Bildschirm-Position", group = grpVis)
+bool    showGeomLines   = input.bool(true,  "Muster-Geometrie & Neckline im Chart zeichnen", group = grpVis)
+bool    enableAlerts    = input.bool(true,  "Webhook JSON-Alerts senden", group = grpVis)
+
+// ============================================================================
+// SEKTION 2: SPEKTRALE STATISTIK, VOLATILITÄT & ZERO-REPAINTING MTF
+// ============================================================================
+// [CACHE RESET S-01]: Ausschließliche Verwendung verifizierter Inputs aus Sektion 1.
+// Keine Vorab-Annahmen über Chart-Zustände. Alle Berechnungen kausal auf t <= bar_index.
+
+// --- 2.1 Hilfsfunktionen für reine Vektor- und Zeitreihen-Mathematik ---
+f_roundToStep(float rawVal, float stepSize) =>
+    float safeStep = math.max(stepSize, 1e-8)
+    math.floor(rawVal / safeStep) * safeStep
+
+f_calcEfficiencyRatio(series float src, simple int len) =>
+    float netChange = math.abs(src - src[len])
+    float sumVolatility = 0.0
+    for i = 0 to len - 1
+        sumVolatility += math.abs(src[i] - src[i + 1])
+    sumVolatility > 0.0 ? math.min(netChange / sumVolatility, 1.0) : 0.0
+
+f_calcHurstProxy(series float src, simple int len) =>
+    // Rescaled-Range-Approximation (R/S-Varianz-Verhältnis über Sub-Fenster)
+    int halfLen = math.max(int(math.floor(len / 2)), 2)
+    float varFull = math.pow(ta.stdev(src, len), 2)
+    float varHalf = math.pow(ta.stdev(src, halfLen), 2)
+    float ratio   = varHalf > 1e-12 ? varFull / (2.0 * varHalf) : 1.0
+    float hRaw    = 0.5 + 0.5 * math.log(math.max(ratio, 0.1)) / math.log(2.0)
+    math.max(0.05, math.min(0.95, hRaw))
+
+f_calcPhaseCosine(series float src, simple int len) =>
+    // Normalisierte Phasen-Projektion cos(phi) aus Preis-Steigung vs. Beschleunigung
+    float vel   = src - src[1]
+    float accel = vel - vel[1]
+    float scale = math.max(ta.stdev(vel, len), syminfo.mintick)
+    float normV = vel / scale
+    float normA = accel / scale
+    float mag   = math.sqrt(normV * normV + normA * normA)
+    mag > 1e-9 ? normV / mag : 0.0
+
+// --- 2.2 Echtzeit-Indikatoren & Spektral-Telemetrie ---
+float atr         = ta.atr(atrPeriod)
+float atrBaseline = ta.sma(atr, statWindow)
+float relVolRatio = atrBaseline > 0.0 ? atr / atrBaseline : 1.0
+
+float logRet      = close > 0.0 and close[1] > 0.0 ? math.log(close / close[1]) : 0.0
+float meanLogRet  = ta.sma(logRet, statWindow)
+float stdLogRet   = math.max(ta.stdev(logRet, statWindow), 1e-8)
+float zLogRet     = (logRet - meanLogRet) / stdLogRet
+
+float priceMean   = ta.sma(close, statWindow)
+float priceStd    = math.max(ta.stdev(close, statWindow), syminfo.mintick)
+float zPrice      = (close - priceMean) / priceStd
+
+float volMean     = ta.sma(volume, statWindow)
+float volStd      = math.max(ta.stdev(volume, statWindow), 1.0)
+float zVolume     = (volume - volMean) / volStd
+
+float effRatio    = f_calcEfficiencyRatio(close, erLength)
+float hurstVal    = f_calcHurstProxy(logRet, statWindow)
+float phaseCos    = f_calcPhaseCosine(close, erLength)
+
+SpectralMetrics spec = SpectralMetrics.new(
+     logReturn       = logRet,
+     meanReturn      = meanLogRet,
+     stdReturn       = stdLogRet,
+     zScorePrice     = zPrice,
+     zScoreVolume    = zVolume,
+     hurstProxy      = hurstVal,
+     efficiencyRatio = effRatio,
+     phaseCosine     = phaseCos
+ )
+
+// --- 2.3 Markt-Regime-Klassifikation ---
+RegimeState currentRegime = switch
+    relVolRatio < 0.80 and spec.efficiencyRatio < 0.25 => RegimeState.COMPRESSION
+    relVolRatio >= 1.15 and spec.phaseCosine > 0.35    => RegimeState.EXPANSION
+    spec.hurstProxy > 0.55 and spec.efficiencyRatio >= 0.30 => RegimeState.TRENDING
+    => RegimeState.EXHAUSTION
+
+// --- 2.4 Zero-Repainting Multi-Timeframe Kontext (HTF EMA-89 & Slope) ---
+string htfTf = timeframe.in_seconds(timeframe.period) < timeframe.in_seconds("15") ? "15" :
+               timeframe.in_seconds(timeframe.period) < timeframe.in_seconds("60") ? "60" : "240"
+
+[htfEma89, htfEma89Prev] = request.security(
+     syminfo.tickerid,
+     htfTf,
+     [ta.ema(close, 89)[1], ta.ema(close, 89)[2]],
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_off
+ )
+
+bool htfBullishAbove = not na(htfEma89) and close > htfEma89
+bool htfSlopeRising  = not na(htfEma89) and not na(htfEma89Prev) and htfEma89 > htfEma89Prev
+bool htfRegimeOk     = not useHtfRegime or htfBullishAbove or (allowReversalBelowHtf and htfSlopeRising)
+
+// ============================================================================
+// SEKTION 3: KINETISCHE DOUBLE-BOTTOM GEOMETRIE & STATE MACHINE
+// ============================================================================
+// [CACHE RESET S-01]: Verifiziert gegen Sektion 1 (DoubleBottomGeometry, PatternPhase)
+// und Sektion 2 (atr, spec, htfRegimeOk). Pivot-Bestätigung strikt auf barstate.isconfirmed.
+
+float pivotLow = ta.pivotlow(low, pivotLeftBars, pivotRightBars)
+
+var DoubleBottomGeometry db = DoubleBottomGeometry.new(
+     phase         = PatternPhase.IDLE,
+     bottom1       = na,
+     bottom1Bar    = 0,
+     middleHigh    = na,
+     middleHighBar = 0,
+     bottom2       = na,
+     bottom2Bar    = 0,
+     symmetryScore = 0.0,
+     depthAtrRatio = 0.0,
+     necklineSlope = 0.0,
+     harmonicRatio = 0.0
+ )
+
+f_resetPattern(DoubleBottomGeometry state) =>
+    state.phase         := PatternPhase.IDLE
+    state.bottom1       := na
+    state.bottom1Bar    := 0
+    state.middleHigh    := na
+    state.middleHighBar := 0
+    state.bottom2       := na
+    state.bottom2Bar    := 0
+    state.symmetryScore := 0.0
+    state.depthAtrRatio := 0.0
+    state.necklineSlope := 0.0
+    state.harmonicRatio := 0.0
+
+if barstate.isconfirmed
+    // Schritt A: Laufende Neckline-Aktualisierung & Verfalls-Prüfung im Zustand FIRST_LOW
+    if db.phase == PatternPhase.FIRST_LOW
+        if high > db.middleHigh
+            db.middleHigh    := high
+            db.middleHighBar := bar_index
+
+        int   elapsedBars = bar_index - db.bottom1Bar
+        float invalidFloor = db.bottom1 * (1.0 - maxBottomDiffPct * 1.35)
+        if elapsedBars > maxPatternBars or close < invalidFloor
+            f_resetPattern(db)
+
+    // Schritt B: Timeout-Prüfung im Zustand ARMED (falls Breakout ausbleibt)
+    if db.phase == PatternPhase.ARMED
+        int barsSinceBottom2 = bar_index - db.bottom2Bar
+        float breakFloor     = math.min(db.bottom1, db.bottom2) - (atr * slAtrBuffer)
+        if barsSinceBottom2 > int(math.round(maxPatternBars * 0.6)) or close < breakFloor
+            f_resetPattern(db)
+
+    // Schritt C: Bestätigtes Pivot-Low auswerten (liegt exakt pivotRightBars zurück)
+    if not na(pivotLow)
+        float lowPrice = low[pivotRightBars]
+        int   lowBar   = bar_index - pivotRightBars
+
+        if db.phase == PatternPhase.IDLE
+            db.phase         := PatternPhase.FIRST_LOW
+            db.bottom1       := lowPrice
+            db.bottom1Bar    := lowBar
+            db.middleHigh    := high[pivotRightBars]
+            db.middleHighBar := lowBar
+            db.bottom2       := na
+            db.bottom2Bar    := 0
+
+        else if db.phase == PatternPhase.FIRST_LOW and lowBar > db.bottom1Bar
+            int   barSpan    = lowBar - db.bottom1Bar
+            float priceDiff  = math.abs(lowPrice - db.bottom1) / math.max(db.bottom1, syminfo.mintick)
+            float avgBottom  = (db.bottom1 + lowPrice) * 0.5
+            float height     = db.middleHigh - avgBottom
+            float depthInAtr = atr > 0.0 ? height / atr : 0.0
+
+            // Zeitliche Symmetrie: Verhältnis Linksschenkel (B1->Peak) zu Rechtsschenkel (Peak->B2)
+            float leftLeg    = math.max(float(db.middleHighBar - db.bottom1Bar), 1.0)
+            float rightLeg   = math.max(float(lowBar - db.middleHighBar), 1.0)
+            float timeSym    = math.min(leftLeg, rightLeg) / math.max(leftLeg, rightLeg)
+            float priceSym   = math.max(0.0, 1.0 - (priceDiff / math.max(maxBottomDiffPct, 1e-6)))
+            float totalSym   = (0.60 * priceSym) + (0.40 * timeSym)
+
+            bool validSpan   = barSpan >= minPatternBars and barSpan <= maxPatternBars
+            bool validDiff   = priceDiff <= maxBottomDiffPct
+            bool validDepth  = depthInAtr >= minDepthAtr
+            bool validSym    = totalSym >= minSymmetryScore
+
+            if validSpan and validDiff and validDepth and validSym
+                db.phase         := PatternPhase.ARMED
+                db.bottom2       := lowPrice
+                db.bottom2Bar    := lowBar
+                db.symmetryScore := totalSym
+                db.depthAtrRatio := depthInAtr
+                db.necklineSlope := (lowPrice - db.bottom1) / float(barSpan)
+                db.harmonicRatio := height > 0.0 ? (lowPrice - db.bottom1) / height : 0.0
+            else if lowPrice < db.bottom1 or barSpan > maxPatternBars
+                // Tieferes oder abgelaufenes Tief startet neuen Struktur-Anker
+                db.phase         := PatternPhase.FIRST_LOW
+                db.bottom1       := lowPrice
+                db.bottom1Bar    := lowBar
+                db.middleHigh    := high[pivotRightBars]
+                db.middleHighBar := lowBar
+                db.bottom2       := na
+                db.bottom2Bar    := 0
+
+// Schritt D: Kinetischer Breakout-Trigger (Neckline-Durchbruch + Spektral-Bestätigung)
+bool rawNecklineBreak = db.phase == PatternPhase.ARMED and not na(db.middleHigh) and not na(db.bottom2) and
+                         close > db.middleHigh and close > open
+
+bool spectralConfirm  = spec.zScoreVolume >= minBreakoutZVol and
+                         spec.efficiencyRatio >= minEfficiency and
+                         spec.phaseCosine > 0.0
+
+bool breakoutSignal   = barstate.isconfirmed and rawNecklineBreak and spectralConfirm and htfRegimeOk
+
+// ============================================================================
+// SEKTION 4: KELLY-VOLATILITY SIZING & ADAPTIVE EXECUTION ENGINE
+// ============================================================================
+// [CACHE RESET S-01]: Verifiziert gegen Sektion 1 (RiskTelemetry, TradeExecutionState),
+// Sektion 2 (atr, relVolRatio, spec) und Sektion 3 (db, breakoutSignal).
+// Fractional Sizing behebt das 0-Lot-Problem bei hochpreisigen Assets wie BTCUSDT.
+
+var TradeExecutionState tr = TradeExecutionState.new(
+     entryPrice            = na,
+     entryBar              = 0,
+     slLevel               = na,
+     initialSlLevel        = na,
+     tp1Level              = na,
+     tp2Level              = na,
+     highestSinceEntry     = 0.0,
+     lowestSinceEntry      = 0.0,
+     maxFavorableExcursion = 0.0,
+     maxAdverseExcursion   = 0.0,
+     tp1Hit                = false,
+     trailUpdates          = 0
+ )
+
+var RiskTelemetry lastRisk = RiskTelemetry.new(10000.0, 0.25, 2.0, 1.0, 200.0, 1.0, 0.0)
+
+f_computeRiskTelemetry(float entryPx, float stopPx) =>
+    float eqNow      = math.max(strategy.equity, 50.0)
+    int   closedCnt  = strategy.closedtrades
+    float winProb    = closedCnt >= 8 ? float(strategy.wintrades) / float(closedCnt) : 0.52
+    float avgWin     = strategy.wintrades > 0 ? strategy.grossprofit / float(strategy.wintrades) : tp2RMultiple
+    float lossCnt    = float(closedCnt - strategy.wintrades)
+    float avgLoss    = lossCnt > 0.0 ? math.abs(strategy.grossloss) / lossCnt : 1.0
+    float payoffB    = avgLoss > 1e-6 ? avgWin / avgLoss : tp2RMultiple
+
+    // Kelly-Kriterium: f* = p - (1 - p) / b
+    float rawKelly   = payoffB > 0.0 ? winProb - ((1.0 - winProb) / payoffB) : 0.15
+    float clampedK   = math.max(0.05, math.min(rawKelly * kellyMultiplier, 0.50))
+
+    // Inverse Volatilitäts-Skalierung (reduziert Größe in Extrem-Spikes, erhöht in ruhigen Phasen)
+    float volScalar  = useVolScaling ? math.max(0.50, math.min(1.50, 1.0 / math.max(relVolRatio, 0.5))) : 1.0
+
+    float targetRisk = baseRiskPercent * volScalar
+    float finalRisk  = useKellyCap ? math.min(targetRisk, clampedK * 100.0) : targetRisk
+    float riskDollar = eqNow * (finalRisk / 100.0)
+    float distUnit   = math.max(entryPx - stopPx, syminfo.mintick * 2.0)
+    float unitValue  = distUnit * syminfo.pointvalue
+
+    // Fractional-Rundung auf qtyStepSize (ermöglicht z.B. 0.045 BTC statt 0!)
+    float rawQty     = unitValue > 0.0 ? riskDollar / unitValue : qtyStepSize
+    float steppedQty = math.max(f_roundToStep(rawQty, qtyStepSize), qtyStepSize)
+
+    RiskTelemetry.new(
+         accountEquity    = eqNow,
+         kellyFraction    = clampedK,
+         effectiveRiskPct = finalRisk,
+         volatilityScalar = volScalar,
+         riskAmount       = riskDollar,
+         riskPerUnit      = distUnit,
+         calculatedQty    = steppedQty
+     )
+
+if barstate.isconfirmed
+    // 4.1 Entry-Ausführung bei bestätigtem Breakout
+    if breakoutSignal and strategy.position_size == 0 and not na(db.bottom2)
+        float structFloor = math.min(db.bottom1, db.bottom2)
+        float rawSl       = structFloor - (atr * slAtrBuffer)
+        RiskTelemetry rt  = f_computeRiskTelemetry(close, rawSl)
+        lastRisk         := rt
+
+        tr.entryPrice            := close
+        tr.entryBar              := bar_index
+        tr.slLevel               := rawSl
+        tr.initialSlLevel        := rawSl
+        tr.tp1Level              := close + (rt.riskPerUnit * tp1RMultiple)
+        tr.tp2Level              := close + (rt.riskPerUnit * tp2RMultiple)
+        tr.highestSinceEntry     := high
+        tr.lowestSinceEntry      := low
+        tr.maxFavorableExcursion := 0.0
+        tr.maxAdverseExcursion   := 0.0
+        tr.tp1Hit                := false
+        tr.trailUpdates          := 0
+
+        strategy.entry("QDB_Long", strategy.long, qty = rt.calculatedQty)
+
+        if enableAlerts
+            alert(
+                 '{"engine":"QDB-KBE-v6.2","action":"BUY","symbol":"' + syminfo.ticker +
+                 '","qty":' + str.tostring(rt.calculatedQty) +
+                 ',"entry":' + str.tostring(close) +
+                 ',"sl":' + str.tostring(tr.slLevel) +
+                 ',"tp1":' + str.tostring(tr.tp1Level) +
+                 ',"tp2":' + str.tostring(tr.tp2Level) +
+                 ',"symmetry":' + str.tostring(db.symmetryScore, "0.00") +
+                 ',"hurst":' + str.tostring(spec.hurstProxy, "0.00") + '}',
+                 alert.freq_once_per_bar_close
+             )
+
+        f_resetPattern(db)
+
+    // 4.2 Aktives Positions- & Chandelier-Management
+    if strategy.position_size > 0 and not na(tr.slLevel)
+        tr.highestSinceEntry     := math.max(tr.highestSinceEntry, high)
+        tr.lowestSinceEntry      := math.min(tr.lowestSinceEntry, low)
+        tr.maxFavorableExcursion := math.max(tr.maxFavorableExcursion, tr.highestSinceEntry - strategy.position_avg_price)
+        tr.maxAdverseExcursion   := math.max(tr.maxAdverseExcursion, strategy.position_avg_price - tr.lowestSinceEntry)
+
+        // Teilgewinnmitnahme TP1 erreicht -> Break-Even-Lock aktivieren
+        if not tr.tp1Hit and high >= tr.tp1Level
+            tr.tp1Hit  := true
+            float bePx = strategy.position_avg_price * (1.0 + 0.0012) // deckt Gebühren ab
+            if bePx > tr.slLevel
+                tr.slLevel      := bePx
+                tr.trailUpdates += 1
+
+        // Adaptiver Chandelier Trailing Stop nach TP1
+        if useChandelier and tr.tp1Hit
+            float effFactor      = adaptiveChandelier ? math.max(0.70, 1.35 - spec.efficiencyRatio) : 1.0
+            float dynamicMult    = chandelierAtrMult * effFactor
+            float chandelierStop = tr.highestSinceEntry - (atr * dynamicMult)
+            if chandelierStop > tr.slLevel
+                tr.slLevel      := chandelierStop
+                tr.trailUpdates += 1
+
+        float posSize = math.abs(strategy.position_size)
+        float minSplitQty = qtyStepSize * 2.0
+
+        if not tr.tp1Hit and posSize >= minSplitQty
+            float halfQty = f_roundToStep(posSize * 0.5, qtyStepSize)
+            strategy.exit("Exit_TP1", from_entry = "QDB_Long", qty = halfQty, limit = tr.tp1Level, stop = tr.slLevel)
+            strategy.exit("Exit_TP2", from_entry = "QDB_Long", limit = tr.tp2Level, stop = tr.slLevel)
+        else
+            strategy.exit("Exit_Rest", from_entry = "QDB_Long", limit = tr.tp2Level, stop = tr.slLevel)
+
+    // 4.3 Lokaler State-Reset nach Positions-Schließung
+    if strategy.position_size == 0 and not breakoutSignal
+        tr.entryPrice            := na
+        tr.entryBar              := 0
+        tr.slLevel               := na
+        tr.initialSlLevel        := na
+        tr.tp1Level              := na
+        tr.tp2Level              := na
+        tr.highestSinceEntry     := 0.0
+        tr.lowestSinceEntry      := 0.0
+        tr.maxFavorableExcursion := 0.0
+        tr.maxAdverseExcursion   := 0.0
+        tr.tp1Hit                := false
+        tr.trailUpdates          := 0
+
+// ============================================================================
+// SEKTION 5: CHART-GEOMETRIE & QUANTITATIVE TELEMETRY HUD
+// ============================================================================
+// [CACHE RESET S-01]: Ausschließliche Lesezugriffe auf verifizierte States (db, tr,
+// spec, lastRisk, currentRegime). Rendering auf barstate.islast für 0-Overhead.
+
+plot(useHtfRegime ? htfEma89 : na, "HTF EMA-89 Regime", color = htfBullishAbove ? color.new(color.aqua, 15) : color.new(color.orange, 25), linewidth = 2)
+plot(showGeomLines and db.phase != PatternPhase.IDLE ? db.middleHigh : na, "Dynamic Neckline", color = color.new(color.yellow, 15), style = plot.style_linebr, linewidth = 2)
+plot(showGeomLines and db.phase != PatternPhase.IDLE ? db.bottom1 : na, "Pivot Bottom 1", color = color.new(color.fuchsia, 45), style = plot.style_linebr, linewidth = 1)
+
+plot(strategy.position_size > 0 ? tr.slLevel  : na, "Adaptive SL / Chandelier", color = color.rgb(255, 82, 82),  style = plot.style_linebr, linewidth = 2)
+plot(strategy.position_size > 0 ? tr.tp1Level : na, "TP1 (50% Scale-Out)",      color = color.rgb(0, 229, 255),  style = plot.style_linebr, linewidth = 1)
+plot(strategy.position_size > 0 ? tr.tp2Level : na, "TP2 (Kinetic Target)",     color = color.rgb(0, 230, 118),  style = plot.style_linebr, linewidth = 2)
+
+plotshape(
+     breakoutSignal,
+     title     = "Quantum Neckline Breakout",
+     location  = location.belowbar,
+     color     = color.rgb(0, 230, 118),
+     style     = shape.triangleup,
+     size      = size.normal,
+     text      = "QDB LONG"
+ )
+
+// --- Quantitative Performance & Telemetry HUD ---
+string hudPosConstant = switch hudPosition
+    DashPos.TOP_RIGHT    => position.top_right
+    DashPos.BOTTOM_RIGHT => position.bottom_right
+    DashPos.TOP_LEFT     => position.top_left
+    DashPos.BOTTOM_LEFT  => position.bottom_left
+
+if showHud and barstate.islast
+    var table hud = table.new(
+         hudPosConstant,
+         columns      = 3,
+         rows         = 14,
+         bgcolor      = color.rgb(11, 15, 22, 6),
+         border_color = color.rgb(42, 50, 62),
+         border_width = 1,
+         frame_color  = color.rgb(0, 229, 255, 30),
+         frame_width  = 2
+     )
+
+    // Echtzeit-Kennzahlen der TradingView Strategy Engine
+    float netProfit   = strategy.netprofit
+    float netPct      = strategy.initial_capital > 0.0 ? (netProfit / strategy.initial_capital) * 100.0 : 0.0
+    float equityNow   = strategy.equity
+    float openPnl     = strategy.openprofit
+    int   totalTrades = strategy.closedtrades
+    int   winTrades   = strategy.wintrades
+    int   lossTrades  = totalTrades - winTrades
+    float winRate     = totalTrades > 0 ? (float(winTrades) / float(totalTrades)) * 100.0 : 0.0
+    float pf          = strategy.grossloss != 0.0 ? math.abs(strategy.grossprofit / strategy.grossloss) : (strategy.grossprofit > 0.0 ? 99.9 : 0.0)
+    float maxDd       = strategy.max_drawdown
+    float maxDdPct    = strategy.initial_capital > 0.0 ? (maxDd / strategy.initial_capital) * 100.0 : 0.0
+    float avgTrade    = totalTrades > 0 ? netProfit / float(totalTrades) : 0.0
+    float expectancy  = totalTrades > 0 ? ((winRate / 100.0) * (winTrades > 0 ? strategy.grossprofit / float(winTrades) : 0.0) - ((1.0 - winRate / 100.0) * (lossTrades > 0 ? math.abs(strategy.grossloss) / float(lossTrades) : 0.0))) : 0.0
+
+    // Farbpalette
+    color cHeader     = color.rgb(20, 26, 36)
+    color cRowAlt     = color.rgb(16, 21, 30)
+    color cHeroBg     = netProfit >= 0.0 ? color.rgb(10, 46, 33) : color.rgb(58, 18, 25)
+    color cCyan       = color.rgb(0, 229, 255)
+    color cGreen      = color.rgb(0, 230, 118)
+    color cRed        = color.rgb(255, 82, 82)
+    color cGold       = color.rgb(255, 215, 64)
+    color cMuted      = color.rgb(138, 149, 165)
+    color cText       = color.rgb(240, 246, 252)
+
+    color cNetCol     = netProfit >= 0.0 ? cGreen : cRed
+    color cOpenCol    = openPnl >= 0.0 ? cGreen : cRed
+    color cWrCol      = winRate >= 55.0 ? cGreen : winRate >= 45.0 ? cGold : cRed
+    color cPfCol      = pf >= 1.5 ? cGreen : pf >= 1.0 ? cGold : cRed
+
+    string sNet       = netProfit >= 0.0 ? "+" : ""
+    string sPct       = netPct >= 0.0 ? "+" : ""
+    string sOpen      = openPnl >= 0.0 ? "+" : ""
+
+    // Zeile 0: Titel & Asset
+    table.cell(hud, 0, 0, "⚡ QDB-KBE v6.2", text_color = cCyan, bgcolor = cHeader, text_size = size.normal, text_halign = text.align_left)
+    table.cell(hud, 1, 0, syminfo.ticker, text_color = cText, bgcolor = cHeader, text_size = size.small, text_halign = text.align_center)
+    table.cell(hud, 2, 0, timeframe.period + " | HTF " + htfTf, text_color = cMuted, bgcolor = cHeader, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 1: Hero Net Profit Banner
+    table.cell(hud, 0, 1, "NET PROFIT", text_color = cText, bgcolor = cHeroBg, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 1, sNet + str.tostring(netProfit, "#,##0.00"), text_color = cNetCol, bgcolor = cHeroBg, text_size = size.large, text_halign = text.align_right)
+    table.cell(hud, 2, 1, "(" + sPct + str.tostring(netPct, "0.0") + "%)", text_color = cNetCol, bgcolor = cHeroBg, text_size = size.small, text_halign = text.align_right)
+
+    // Zeile 2: Equity & Floating PnL
+    table.cell(hud, 0, 2, "Account Equity", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 2, str.tostring(equityNow, "#,##0.00"), text_color = cText, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 2, "Open: " + sOpen + str.tostring(openPnl, "0.00"), text_color = cOpenCol, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 3: Win Rate
+    table.cell(hud, 0, 3, "Win Rate", text_color = cMuted, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 3, str.tostring(winRate, "0.0") + "%", text_color = cWrCol, text_size = size.normal, text_halign = text.align_right)
+    table.cell(hud, 2, 3, str.tostring(winTrades) + "W / " + str.tostring(lossTrades) + "L", text_color = cMuted, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 4: Profit Factor
+    table.cell(hud, 0, 4, "Profit Factor", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 4, str.tostring(pf, "0.00"), text_color = cPfCol, bgcolor = cRowAlt, text_size = size.normal, text_halign = text.align_right)
+    table.cell(hud, 2, 4, pf >= 1.6 ? "ELITE" : pf >= 1.1 ? "SOLID" : "CALIBRATING", text_color = cPfCol, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 5: Expectancy & Avg Trade
+    table.cell(hud, 0, 5, "Expectancy / Trade", text_color = cMuted, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 5, (expectancy >= 0.0 ? "+" : "") + str.tostring(expectancy, "#,##0.00"), text_color = expectancy >= 0.0 ? cGreen : cRed, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 5, "Avg: " + str.tostring(avgTrade, "0.00"), text_color = cMuted, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 6: Max Drawdown & Kelly Risk
+    table.cell(hud, 0, 6, "Max Drawdown", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 6, "-" + str.tostring(maxDd, "#,##0.00"), text_color = color.rgb(255, 138, 128), bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 6, str.tostring(maxDdPct, "0.1") + "% DD", text_color = cMuted, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 7: Spektrale Mathematik Header
+    table.cell(hud, 0, 7, "SPECTRAL & QUANT CORE", text_color = cCyan, bgcolor = cHeader, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(hud, 1, 7, "Hurst: " + str.tostring(spec.hurstProxy, "0.00"), text_color = cGold, bgcolor = cHeader, text_size = size.tiny, text_halign = text.align_center)
+    table.cell(hud, 2, 7, "ER: " + str.tostring(spec.efficiencyRatio, "0.00"), text_color = cText, bgcolor = cHeader, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 8: Markt-Regime
+    color cReg = currentRegime == RegimeState.EXPANSION or currentRegime == RegimeState.TRENDING ? cGreen : currentRegime == RegimeState.COMPRESSION ? cGold : cCyan
+    table.cell(hud, 0, 8, "Market Regime", text_color = cMuted, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 8, str.tostring(currentRegime), text_color = cReg, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(hud, 2, 8, "cos(φ): " + str.tostring(spec.phaseCosine, "0.00"), text_color = spec.phaseCosine > 0.0 ? cGreen : cRed, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 9: Z-Score Telemetrie
+    table.cell(hud, 0, 9, "Z-Score (Px / Vol)", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 9, str.tostring(spec.zScorePrice, "0.00") + "σ", text_color = cText, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 9, "Vol: " + str.tostring(spec.zScoreVolume, "0.00") + "σ", text_color = spec.zScoreVolume >= minBreakoutZVol ? cGreen : cMuted, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 10: Kelly & Fractional Sizing
+    table.cell(hud, 0, 10, "Kelly / Risk Sizing", text_color = cMuted, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 10, str.tostring(lastRisk.effectiveRiskPct, "0.00") + "%", text_color = cCyan, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 10, "K*: " + str.tostring(lastRisk.kellyFraction * 100.0, "0.0") + "%", text_color = cMuted, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 11: Pattern Geometry State
+    string phaseLabel = switch db.phase
+        PatternPhase.IDLE      => "SCANNING"
+        PatternPhase.FIRST_LOW => "PIVOT 1 LOCKED"
+        PatternPhase.ARMED     => "ARMED (" + str.tostring(db.symmetryScore * 100.0, "0") + "% Sym)"
+    color phaseColor = db.phase == PatternPhase.ARMED ? cGreen : db.phase == PatternPhase.FIRST_LOW ? cGold : cMuted
+    table.cell(hud, 0, 11, "Double Bottom", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 11, phaseLabel, text_color = phaseColor, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(hud, 2, 11, not na(db.middleHigh) ? str.tostring(db.middleHigh, format.mintick) : "—", text_color = cGold, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 12: HTF Regime Status
+    table.cell(hud, 0, 12, "HTF EMA-89 Filter", text_color = cMuted, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 12, htfBullishAbove ? "ABOVE EMA" : htfSlopeRising ? "SLOPE TURN" : "FILTERED", text_color = htfRegimeOk ? cGreen : cRed, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(hud, 2, 12, not na(htfEma89) ? str.tostring(htfEma89, format.mintick) : "—", text_color = cMuted, text_size = size.tiny, text_halign = text.align_right)
+
+    // Zeile 13: Active Position & Trailing Telemetrie
+    string posLabel = strategy.position_size > 0 ? (tr.tp1Hit ? "LONG (BE + TRAIL)" : "LONG ACTIVE") : "FLAT"
+    color  posColor = strategy.position_size > 0 ? cGreen : cMuted
+    table.cell(hud, 0, 13, "Execution State", text_color = cMuted, bgcolor = cRowAlt, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 13, posLabel, text_color = posColor, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(hud, 2, 13, strategy.position_size > 0 ? "Qty: " + str.tostring(strategy.position_size) : "READY", text_color = cText, bgcolor = cRowAlt, text_size = size.tiny, text_halign = text.align_right)

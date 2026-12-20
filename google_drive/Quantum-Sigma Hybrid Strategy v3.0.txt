@@ -1,0 +1,250 @@
+//@version=6
+strategy(
+     title                   = "Quantum-Sigma Hybrid Strategy v3.0",
+     overlay                 = true,
+     pyramiding              = 0,
+     calc_on_every_tick      = false,
+     calc_on_order_fills     = false,
+     process_orders_on_close = false,
+     default_qty_type        = strategy.fixed,
+     default_qty_value       = 0,
+     initial_capital         = 1000,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.05,
+     slippage                = 1,
+     max_bars_back           = 1000
+)
+
+import finnp17/QuantumSigmaLib/1 as qs
+
+// ============================================================================
+// 1. INPUTS (EXAKTE PARAMETER AUS DER CSV)
+// ============================================================================
+
+string grp_core = "1. Quantum & Hurst Core"
+int   historyBars       = input.int(49, "History Bars for Quantum Analysis", minval = 10, maxval = 2048, group = grp_core)
+float confThreshold     = input.float(0.55, "Minimum Quantum Confidence", minval = 0.01, maxval = 1.0, step = 0.01, group = grp_core)
+float momentumThreshold = input.float(0.08, "Minimum Quantum Momentum", minval = 0.0, maxval = 1.0, step = 0.01, group = grp_core)
+float memoryDecay       = input.float(0.86, "Quantum Memory Decay", minval = 0.50, maxval = 0.99, step = 0.01, group = grp_core)
+float memoryThreshold   = input.float(0.05, "Quantum Memory Threshold", minval = 0.01, maxval = 1.0, step = 0.01, group = grp_core)
+int   hurstLen          = input.int(63, "Sigma Hurst R/S Window", minval = 20, maxval = 252, group = grp_core)
+float hurstTrendThr     = input.float(0.58, "Hurst Persistent Threshold", minval = 0.51, maxval = 0.75, step = 0.01, group = grp_core)
+float hurstMrThr        = input.float(0.42, "Hurst Mean-Rev Threshold", minval = 0.25, maxval = 0.49, step = 0.01, group = grp_core)
+
+string grp_filt = "2. Trend, Volume, ATR & KAMA Filters"
+bool   useEMAfilter          = input.bool(true, "Use EMA Trend Filter", group = grp_filt)
+int    trendEmaLen           = input.int(34, "Trend EMA Length", minval = 1, maxval = 500, group = grp_filt)
+bool   useMTFfilter          = input.bool(true, "Use Higher Timeframe Trend Filter", group = grp_filt)
+string mtfTf                 = input.timeframe("240", "MTF Trend Timeframe", group = grp_filt) // 4 hours
+bool   useVolFilter          = input.bool(true, "Use Volume Filter", group = grp_filt)
+int    volLookback           = input.int(30, "Volume SMA Length", minval = 1, maxval = 500, group = grp_filt)
+float  volMultiplier         = input.float(1.00, "Minimum Relative Volume", minval = 0.01, step = 0.05, group = grp_filt)
+bool   useATRfilter          = input.bool(true, "Use ATR Volatility Filter", group = grp_filt)
+int    atrLen                = input.int(14, "ATR Length", minval = 1, maxval = 500, group = grp_filt)
+int    atrMaLen              = input.int(21, "ATR SMA Length", minval = 1, maxval = 500, group = grp_filt)
+float  atrMultiplier         = input.float(0.95, "Minimum ATR vs ATR-SMA", minval = 0.01, step = 0.05, group = grp_filt)
+bool   useCandleFilter       = input.bool(true, "Use Candle Body Filter", group = grp_filt)
+float  bodyRatioMin          = input.float(0.35, "Minimum Candle Body Ratio", minval = 0.0, maxval = 1.0, step = 0.02, group = grp_filt)
+bool   useKamaFilter         = input.bool(true, "Use KAMA Filter", group = grp_filt)
+int    kamaErLen             = input.int(10, "KAMA ER Length", minval = 1, maxval = 200, group = grp_filt)
+int    kamaFastLen           = input.int(6, "KAMA Fast Length", minval = 1, maxval = 50, group = grp_filt)
+int    kamaSlowLen           = input.int(24, "KAMA Slow Length", minval = 2, maxval = 300, group = grp_filt)
+bool   kamaRequireSlope      = input.bool(true, "Require KAMA Slope Direction", group = grp_filt)
+
+string grp_tma = "3. TMA & Candlestick Pattern Boost"
+bool useTmaTrendFilter    = input.bool(true, "Use TMA Trend Context", group = grp_tma)
+bool useTmaPatternBoost   = input.bool(true, "Use TMA Pattern Score Boost", group = grp_tma)
+int  tmaPatternBonusScore = input.int(3, "TMA Pattern Bonus Score", minval = 0, maxval = 5, group = grp_tma)
+
+string grp_layers = "4. CISD, UT Bot & HFT Layers"
+bool   useCisdEntryLayer        = input.bool(true, "Use CISD MTF Entry Layer", group = grp_layers)
+string cisdTfHigher             = input.timeframe("240", "CISD Higher Timeframe", group = grp_layers) // 4 hours
+string cisdTfMid                = input.timeframe("30", "CISD Mid Timeframe", group = grp_layers)     // 30 minutes
+int    cisdAlignmentConfirmBars = input.int(1, "CISD Alignment Confirm Bars", minval = 1, maxval = 10, group = grp_layers)
+bool   useUtFinalTrigger        = input.bool(true, "Use UT Bot Final Trigger", group = grp_layers)
+float  utKeyValue               = input.float(0.90, "UT Key Value", minval = 0.1, step = 0.05, group = grp_layers)
+int    utAtrPeriod              = input.int(10, "UT ATR Period", minval = 1, maxval = 200, group = grp_layers)
+bool   utUseHeikinAshi          = input.bool(false, "UT Source from Heikin Ashi", group = grp_layers)
+bool   useHftTurboLayer         = input.bool(true, "Use HFT Turbo Entry Layer", group = grp_layers)
+int    hftSignalScoreMin        = input.int(5, "HFT Minimum Score", minval = 1, maxval = 20, group = grp_layers)
+int    hftSignalEdgeMin         = input.int(2, "HFT Minimum Edge", minval = 0, maxval = 20, group = grp_layers)
+float  hftMinMoveAtr            = input.float(0.25, "HFT Min Move ATR", minval = 0.0, step = 0.05, group = grp_layers)
+bool   useHftKamaPositionFilter = input.bool(true, "HFT KAMA Position Filter", group = grp_layers)
+int    hftKamaLen               = input.int(9, "HFT KAMA Length", minval = 2, maxval = 100, group = grp_layers)
+bool   useHftCisdGate           = input.bool(true, "HFT Needs CISD Alignment", group = grp_layers)
+bool   useHftTmaGate            = input.bool(true, "HFT Needs TMA Trend", group = grp_layers)
+bool   useHftCooldownGate       = input.bool(true, "HFT Uses Signal Cooldown", group = grp_layers)
+
+string grp_chop = "5. Chop / Regime Guard"
+bool  useChopRegimeFilter   = input.bool(true, "Block Entries in Detected Chop Regime", group = grp_chop)
+float chopAdxMax            = input.float(18.0, "Chop ADX Max", minval = 1.0, maxval = 50.0, step = 0.5, group = grp_chop)
+float chopEmaSlopeAtrMax    = input.float(0.035, "Chop EMA Slope Max ATR Fraction", minval = 0.001, maxval = 1.0, step = 0.005, group = grp_chop)
+int   chopVwapCrossLookback = input.int(12, "VWAP Cross Lookback", minval = 3, maxval = 200, group = grp_chop)
+float chopVwapCrossMin      = input.float(3.0, "Minimum VWAP Crosses for Chop", minval = 1.0, maxval = 50.0, step = 1.0, group = grp_chop)
+
+string grp_sig = "6. Sniper Bias & Signal Cluster"
+bool  useSniperBiasFilter   = input.bool(true, "Require Hard Sniper Bias Alignment", group = grp_sig)
+float sniperMinPct          = input.float(58.0, "Minimum Sniper Score %", minval = 40.0, maxval = 100.0, step = 1.0, group = grp_sig)
+bool  useSniperCrossTrigger = input.bool(true, "Allow EMA 9/21 Sniper Cross Trigger", group = grp_sig)
+float strongBiasDiff        = input.float(45.0, "Strong Bias Difference", minval = 10.0, maxval = 100.0, step = 2.0, group = grp_sig)
+bool  useSignalCluster      = input.bool(true, "Use Signal Cluster Gate", group = grp_sig)
+float clusterConsensusMin   = input.float(0.55, "Cluster Consensus Threshold", minval = 0.50, maxval = 1.0, step = 0.01, group = grp_sig)
+float minClusterStrength    = input.float(54.0, "Minimum Cluster Strength", minval = 30.0, maxval = 100.0, step = 1.0, group = grp_sig)
+float maxClusterConflict    = input.float(30.0, "Maximum Cluster Conflict", minval = 0.0, maxval = 100.0, step = 1.0, group = grp_sig)
+int   clusterBonusScore     = input.int(2, "Cluster Score Bonus", minval = 0, maxval = 5, group = grp_sig)
+int   signalIntervalMin     = input.int(120, "Signal Interval Minutes", minval = 1, maxval = 240, group = grp_sig)
+int   signalScoreMin        = input.int(7, "Minimum Total Score", minval = 1, maxval = 30, group = grp_sig)
+int   signalEdgeMin         = input.int(2, "Minimum Score Edge", minval = 0, maxval = 30, group = grp_sig)
+float minMoveAtr            = input.float(0.40, "Minimum Move from Last Signal ATR", minval = 0.0, step = 0.05, group = grp_sig)
+
+string grp_risk = "7. Risk, Multi-TP & Sigma Drawdown Tiers"
+string stopMode           = input.string("Combined", "Stop-Loss Mode", options = ["ATR", "Structure", "Combined"], group = grp_risk)
+float  slAtrMultiplier    = input.float(1.50, "SL ATR Multiplier", minval = 0.1, step = 0.05, group = grp_risk)
+int    swingStopLen       = input.int(6, "Swing Stop Length", minval = 3, maxval = 50, group = grp_risk)
+float  swingStopBufferAtr = input.float(0.20, "Swing Stop Buffer ATR", minval = 0.0, step = 0.05, group = grp_risk)
+float  stopSlippageTicks  = input.float(1.75, "Stop Slippage Ticks", minval = 0.0, step = 0.25, group = grp_risk)
+float  tpRiskCapAtr       = input.float(0.75, "TP Risk Cap ATR", minval = 0.1, step = 0.05, group = grp_risk)
+bool   useTrueStopRisk    = input.bool(true, "Use True Stop Risk for TP", group = grp_risk)
+float  tp1Mult            = input.float(0.67, "TP1 Multiple (R)", minval = 0.10, step = 0.05, group = grp_risk)
+float  tp2Mult            = input.float(2.00, "TP2 Multiple (R)", minval = 0.20, step = 0.05, group = grp_risk)
+float  tp3Mult            = input.float(3.20, "TP3 Multiple (R)", minval = 0.30, step = 0.05, group = grp_risk)
+float  tp4Mult            = input.float(4.20, "TP4 Visual Multiple", minval = 0.50, step = 0.05, group = grp_risk)
+float  tp5Mult            = input.float(5.50, "TP5 Visual Multiple", minval = 0.50, step = 0.05, group = grp_risk)
+float  tp1PartialClosePct = input.float(25.0, "TP1 Partial Close %", minval = 1.0, maxval = 90.0, step = 1.0, group = grp_risk)
+float  tp2PartialClosePct = input.float(65.0, "TP2 Partial Close %", minval = 1.0, maxval = 90.0, step = 1.0, group = grp_risk)
+float  trailAfterTp1Pct   = input.float(0.30, "Trailing Stop After TP1 %", minval = 0.05, step = 0.05, group = grp_risk)
+float  riskPerTradePct    = input.float(2.20, "Risk per Trade %", minval = 0.05, maxval = 10.0, step = 0.05, group = grp_risk)
+float  leverageInput      = input.float(10.0, "Leverage", minval = 1.0, maxval = 125.0, step = 1.0, group = grp_risk)
+float  maxMarginPct       = input.float(25.0, "Max Margin % Equity", minval = 1.0, maxval = 100.0, step = 1.0, group = grp_risk)
+float  minPositionUsdt    = input.float(25.0, "Minimum Position Notional USDT", minval = 0.0, step = 5.0, group = grp_risk)
+float  maxPositionUsdt    = input.float(10000.0, "Maximum Position Notional USDT", minval = 10.0, step = 100.0, group = grp_risk)
+bool   useSigmaDdTiers    = input.bool(true, "Use Sigma Drawdown Tier Scaling", group = grp_risk)
+float  ddTier1Pct         = input.float(5.0, "Sigma Tier 1 Drawdown %", minval = 1.0, maxval = 20.0, step = 0.5, group = grp_risk)
+float  ddTier2Pct         = input.float(10.0, "Sigma Tier 2 Drawdown %", minval = 2.0, maxval = 30.0, step = 0.5, group = grp_risk)
+float  ddTier3Pct         = input.float(15.0, "Sigma Tier 3 Drawdown %", minval = 3.0, maxval = 50.0, step = 0.5, group = grp_risk)
+
+string grp_err = "8. Adaptive Error Guard & Prop Firm Rules"
+bool  useErrorGuard           = input.bool(false, "Use Adaptive Error Guard", group = grp_err)
+int   errorCooldownBars       = input.int(8, "Base Error Cooldown Bars", minval = 1, maxval = 500, group = grp_err)
+int   errorChopBars           = input.int(3, "Chop-Loss Max Holding Bars", minval = 1, maxval = 100, group = grp_err)
+int   errorRepeatLookbackBars = input.int(40, "Same-Error Lookback Bars", minval = 5, maxval = 1000, group = grp_err)
+float errorRetestAtr          = input.float(0.35, "Block Same Direction Near Bad Entry ATR", minval = 0.05, maxval = 5.0, step = 0.05, group = grp_err)
+int   maxErrorMultiplier      = input.int(4, "Max Cooldown Multiplier", minval = 1, maxval = 20, group = grp_err)
+bool  resetErrorsAfterWin     = input.bool(true, "Reset Error Streak After Winning Trade", group = grp_err)
+bool  useStateSyncGuard       = input.bool(true, "Use Orphan State Sync Guard", group = grp_err)
+bool  visualTargetsTp1Only    = input.bool(true, "Mark TP2-TP5 Only After Confirmed TP1", group = grp_err)
+float propAccountSize         = input.float(1000.0, "Prop Account Size", minval = 1.0, step = 100.0, group = grp_err)
+float propDailyDdLimit        = input.float(5.0, "Prop Max Daily Drawdown %", minval = 0.5, step = 0.5, group = grp_err)
+float propMaxDdLimit          = input.float(10.0, "Prop Max Total Drawdown %", minval = 1.0, step = 0.5, group = grp_err)
+float propProfitTarget        = input.float(100.0, "Prop Profit Target %", minval = 1.0, step = 1.0, group = grp_err)
+bool  blockOnPropFail         = input.bool(false, "Hard Stop Trading on Prop DD Limit", group = grp_err)
+
+string grp_vis = "9. Schedule & Visuals"
+bool   useTimeFilter   = input.bool(false, "Use Time Filter", group = grp_vis)
+int    startHour       = input.int(7, "Start Trading Hour", minval = 0, maxval = 23, group = grp_vis)
+int    endHour         = input.int(23, "End Trading Hour", minval = 0, maxval = 23, group = grp_vis)
+bool   showDashboard   = input.bool(true, "Show Dashboard Table", group = grp_vis)
+string dashTextSizeStr = input.string("small", "Dashboard Font Size", options = ["tiny", "small", "normal", "large", "huge"], group = grp_vis)
+bool   showRibbon      = input.bool(true, "Show EMA Ribbon", group = grp_vis)
+bool   showVwap        = input.bool(true, "Show VWAP", group = grp_vis)
+bool   showKama        = input.bool(true, "Show KAMA", group = grp_vis)
+bool   showTmaTrend    = input.bool(true, "Show TMA SMMA Lines", group = grp_vis)
+bool   showSignals     = input.bool(true, "Show Entry & Exit Markers", group = grp_vis)
+
+// ============================================================================
+// 2. MULTI-TIMEFRAME DATA (NO LOOKAHEAD) & CONFIG BUNDLING
+// ============================================================================
+f_getMtfTrend(int len) =>
+    [b, s] = qs.mtfTrendStates(len)
+    [b[1], s[1]]
+
+[mtfBull, mtfBear] = request.security(syminfo.tickerid, mtfTf, f_getMtfTrend(trendEmaLen), lookahead = barmerge.lookahead_off)
+float rsi5m        = request.security(syminfo.tickerid, "5", ta.rsi(close, 14)[1], lookahead = barmerge.lookahead_off)
+int cisdHigher     = request.security(syminfo.tickerid, cisdTfHigher, qs.calcCisdState()[1], lookahead = barmerge.lookahead_off)
+int cisdMid        = request.security(syminfo.tickerid, cisdTfMid, qs.calcCisdState()[1], lookahead = barmerge.lookahead_off)
+float utSrcPx      = utUseHeikinAshi ? request.security(ticker.heikinashi(syminfo.tickerid), timeframe.period, close[1], lookahead = barmerge.lookahead_off) : close
+
+qs.MtfContext mtf = qs.MtfContext.new(mtfBull, mtfBear, rsi5m, cisdHigher, cisdMid, utSrcPx)
+qs.AccountSnapshot snap = qs.AccountSnapshot.new(strategy.equity, strategy.netprofit, strategy.position_size, strategy.opentrades, strategy.closedtrades)
+
+qs.HybridConfig cfg = qs.HybridConfig.new(
+     historyBars, confThreshold, momentumThreshold, memoryDecay, memoryThreshold, hurstLen, hurstTrendThr, hurstMrThr,
+     useEMAfilter, trendEmaLen, useMTFfilter, useVolFilter, volLookback, volMultiplier, useATRfilter, atrLen, atrMaLen, atrMultiplier,
+     useCandleFilter, bodyRatioMin, useKamaFilter, kamaErLen, kamaFastLen, kamaSlowLen, kamaRequireSlope,
+     useTmaTrendFilter, useTmaPatternBoost, tmaPatternBonusScore,
+     useCisdEntryLayer, cisdAlignmentConfirmBars, useUtFinalTrigger, utKeyValue, utAtrPeriod,
+     useHftTurboLayer, hftSignalScoreMin, hftSignalEdgeMin, hftMinMoveAtr, useHftKamaPositionFilter, hftKamaLen, useHftCisdGate, useHftTmaGate, useHftCooldownGate,
+     useChopRegimeFilter, chopAdxMax, chopEmaSlopeAtrMax, chopVwapCrossLookback, chopVwapCrossMin,
+     useSniperBiasFilter, sniperMinPct, useSniperCrossTrigger, strongBiasDiff,
+     useSignalCluster, clusterConsensusMin, minClusterStrength, maxClusterConflict, clusterBonusScore,
+     signalIntervalMin, signalScoreMin, signalEdgeMin, minMoveAtr,
+     stopMode, slAtrMultiplier, swingStopLen, swingStopBufferAtr, stopSlippageTicks, tpRiskCapAtr, useTrueStopRisk,
+     tp1Mult, tp2Mult, tp3Mult, tp4Mult, tp5Mult, tp1PartialClosePct, tp2PartialClosePct, trailAfterTp1Pct,
+     riskPerTradePct, leverageInput, maxMarginPct, minPositionUsdt, maxPositionUsdt,
+     useSigmaDdTiers, ddTier1Pct, ddTier2Pct, ddTier3Pct,
+     useErrorGuard, errorCooldownBars, errorChopBars, errorRepeatLookbackBars, errorRetestAtr, maxErrorMultiplier, resetErrorsAfterWin,
+     useStateSyncGuard, visualTargetsTp1Only,
+     propAccountSize, propDailyDdLimit, propMaxDdLimit, propProfitTarget, blockOnPropFail,
+     useTimeFilter, startHour, endHour
+ )
+
+// ============================================================================
+// 3. ENGINE EXECUTION
+// ============================================================================
+
+bool isNewDay = ta.change(time("D")) != 0
+var qs.HybridState st = qs.initState(strategy.initial_capital)
+st := qs.step(st, cfg, snap, mtf, isNewDay, 14, 34, 10, 6)
+
+// ============================================================================
+// 4. ORDER EXECUTION & MULTI-STAGE EXITS
+// ============================================================================
+
+if st.forcePropExit
+    strategy.close_all(comment = "Prop Guard Exit")
+else if st.buySignal
+    strategy.entry("Long", strategy.long, qty = st.activeEntryQty, comment = "Clean Long", alert_message = st.entryWebhookJson)
+else if st.sellSignal
+    strategy.entry("Short", strategy.short, qty = st.activeEntryQty, comment = "Clean Short", alert_message = st.entryWebhookJson)
+
+float tp3Pct = math.max(1.0, 100.0 - tp1PartialClosePct - tp2PartialClosePct)
+
+// Long Exits
+if (strategy.position_size > 0.0 or st.buySignal) and not na(st.stopPrice) and not na(st.tp1Price)
+    strategy.exit("Long_TP1", from_entry = "Long", limit = st.tp1Price, stop = st.stopPrice, qty_percent = tp1PartialClosePct, comment_profit = "TP1 Long", comment_loss = st.trailActive ? "Trail Long" : "SL Long", alert_profit = st.tp1WebhookJson, alert_loss = st.slWebhookJson)
+    strategy.exit("Long_TP2", from_entry = "Long", limit = st.tp2Price, stop = st.stopPrice, qty_percent = tp2PartialClosePct, comment_profit = "TP2 Long", comment_loss = st.trailActive ? "Trail Long" : "SL Long", alert_profit = st.tp2WebhookJson, alert_loss = st.slWebhookJson)
+    strategy.exit("Long_TP3", from_entry = "Long", limit = st.tp3Price, stop = st.stopPrice, qty_percent = tp3Pct,             comment_profit = "TP3 Long", comment_loss = st.trailActive ? "Trail Long" : "SL Long", alert_profit = st.tp3WebhookJson, alert_loss = st.slWebhookJson)
+
+// Short Exits
+if (strategy.position_size < 0.0 or st.sellSignal) and not na(st.stopPrice) and not na(st.tp1Price)
+    strategy.exit("Short_TP1", from_entry = "Short", limit = st.tp1Price, stop = st.stopPrice, qty_percent = tp1PartialClosePct, comment_profit = "TP1 Short", comment_loss = st.trailActive ? "Trail Short" : "SL Short", alert_profit = st.tp1WebhookJson, alert_loss = st.slWebhookJson)
+    strategy.exit("Short_TP2", from_entry = "Short", limit = st.tp2Price, stop = st.stopPrice, qty_percent = tp2PartialClosePct, comment_profit = "TP2 Short", comment_loss = st.trailActive ? "Trail Short" : "SL Short", alert_profit = st.tp2WebhookJson, alert_loss = st.slWebhookJson)
+    strategy.exit("Short_TP3", from_entry = "Short", limit = st.tp3Price, stop = st.stopPrice, qty_percent = tp3Pct,             comment_profit = "TP3 Short", comment_loss = st.trailActive ? "Trail Short" : "SL Short", alert_profit = st.tp3WebhookJson, alert_loss = st.slWebhookJson)
+
+// ============================================================================
+// 5. VISUALS, PLOTS & DASHBOARD
+// ============================================================================
+
+pFast = plot(showRibbon ? st.ema9 : na,  color = color.new(color.green, 20), title = "EMA 9")
+pSlow = plot(showRibbon ? st.ema21 : na, color = color.new(color.red, 20),   title = "EMA 21")
+fill(pFast, pSlow, color = st.ema9 > st.ema21 ? color.new(color.green, 75) : color.new(color.red, 75))
+
+plot(showVwap ? st.vwapValue : na, color = close > st.vwapValue ? color.green : color.red, linewidth = 2, title = "VWAP")
+plot(showKama ? st.kamaValue : na, color = hlcc4 >= st.kamaValue ? color.aqua : color.fuchsia, linewidth = 2, title = "KAMA")
+
+plot(showTmaTrend ? st.tmaSmma21 : na,  color = color.white,             linewidth = 1, title = "TMA 21 SMMA")
+plot(showTmaTrend ? st.tmaSmma50 : na,  color = color.new(#6aff00, 0),   linewidth = 1, title = "TMA 50 SMMA")
+plot(showTmaTrend ? st.tmaSmma100 : na, color = color.new(color.yellow, 0), linewidth = 1, title = "TMA 100 SMMA")
+plot(showTmaTrend ? st.tmaSmma200 : na, color = color.new(#ff0500, 0),   linewidth = 2, title = "TMA 200 SMMA")
+
+plot(strategy.position_size != 0.0 ? st.stopPrice : na, color = st.trailActive ? color.orange : color.red, style = plot.style_linebr, linewidth = 2, title = "Active Stop / Trail")
+
+plotshape(showSignals and st.buySignal,  title = "Clean Buy",  style = shape.arrowup,   location = location.belowbar, color = color.green, size = size.normal, text = "BUY")
+plotshape(showSignals and st.sellSignal, title = "Clean Sell", style = shape.arrowdown, location = location.abovebar, color = color.red,   size = size.normal, text = "SELL")
+plotshape(showSignals and st.positionReduced and st.activeTradeDir == 1,  title = "Long TP1 Hit",  style = shape.circle, location = location.abovebar, color = color.aqua, size = size.tiny, text = "TP1")
+plotshape(showSignals and st.positionReduced and st.activeTradeDir == -1, title = "Short TP1 Hit", style = shape.circle, location = location.belowbar, color = color.aqua, size = size.tiny, text = "TP1")
+plotshape(showSignals and st.positionJustClosed,                          title = "Flat Confirmed", style = shape.xcross, location = location.top,      color = color.orange, size = size.tiny, text = "FLAT")
+
+var table dash = table.new(position.top_right, 2, 28, bgcolor = color.new(#FFF9C4, 10), border_width = 1, border_color = color.new(color.gray, 60))
+if showDashboard
+    qs.renderDashboard(dash, st, cfg, snap, dashTextSizeStr)
