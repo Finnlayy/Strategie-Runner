@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { KrakenAccountLedgers, KrakenSpotPosition, KrakenProPosition } from "../types";
 
-import { safeFetchJson } from "../lib/api";
+import { fetchCached } from "../lib/realtimeCache";
 
 interface KrakenLedgersPanelProps {
   isPaperTrading?: boolean;
@@ -31,7 +31,8 @@ export default function KrakenLedgersPanel({
   const fetchLedgers = async () => {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     try {
-      const data = await safeFetchJson<KrakenAccountLedgers>("/api/kraken/ledgers", undefined, 4000);
+      // Shared cache: dedupes concurrent requests and serves the last result stale-while-revalidate.
+      const data = await fetchCached<KrakenAccountLedgers>("kraken-ledgers", "/api/kraken/ledgers", { staleMs: 8000 });
       if (data) {
         setLedgers(data);
       }
@@ -416,10 +417,32 @@ export default function KrakenLedgersPanel({
                 Margin Health Level
               </span>
               <div className="flex items-baseline space-x-1.5 mt-1">
-                <span className="text-xl font-bold text-white tracking-tight">
-                  {ledgers?.pro.marginLevelPercent || 100}%
+                <span
+                  className={`text-xl font-bold tracking-tight ${
+                    (ledgers?.pro.marginLevelPercent || 0) >= 150
+                      ? 'text-white'
+                      : (ledgers?.pro.marginLevelPercent || 0) >= 100
+                        ? 'text-amber-300'
+                        : 'text-rose-400'
+                  }`}
+                  title="UI-Farbschwelle (kein Börsenfakt): <150% beobachten, <100% kritisch"
+                >
+                  {ledgers?.pro.marginLevelPercent ?? 0}%
                 </span>
-                <span className="text-xs text-emerald-400 font-semibold">(Safe)</span>
+                <span
+                  className={`text-xs font-semibold ${
+                    (ledgers?.pro.marginLevelPercent || 0) >= 150
+                      ? 'text-emerald-400'
+                      : (ledgers?.pro.marginLevelPercent || 0) >= 100
+                        ? 'text-amber-400'
+                        : 'text-rose-400'
+                  }`}
+                >
+                  {(() => {
+                    const lvl = ledgers?.pro.marginLevelPercent || 0;
+                    return lvl >= 150 ? '(stabil)' : lvl >= 100 ? '(beobachten)' : '(kritisch)';
+                  })()}
+                </span>
               </div>
               <span className="text-[10px] text-zinc-400 mt-1 block">
                 Used margin: ${(ledgers?.pro.usedMarginUSD || 0).toLocaleString()} USD
@@ -449,11 +472,37 @@ export default function KrakenLedgersPanel({
           {/* Pro / Futures Positions Detailed Ledger Table */}
           <div className="bg-zinc-900 border border-zinc-800 rounded-lg overflow-hidden shadow-lg">
             <div className="p-3.5 border-b border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-              <div className="flex items-center space-x-2">
+              <div className="flex items-center space-x-2 flex-wrap">
                 <Zap className="w-4 h-4 text-purple-400" />
                 <h3 className="text-xs font-bold text-white uppercase tracking-wider">
                   Kraken Pro / Futures &amp; Margin Position Ledger
                 </h3>
+                {/* Data provenance badge (UI plan Phase 0): demo/live/unavailable stay distinguishable */}
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[9px] font-bold uppercase tracking-wider ${
+                    ledgers?.pro.dataQuality === 'live'
+                      ? 'bg-emerald-950/70 text-emerald-300 border-emerald-800'
+                      : ledgers?.pro.dataQuality === 'demo'
+                        ? 'bg-amber-950/70 text-amber-300 border-amber-800'
+                        : ledgers?.pro.dataQuality === 'error' || ledgers?.pro.dataQuality === 'unavailable'
+                          ? 'bg-rose-950/70 text-rose-300 border-rose-800'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                  }`}
+                  title={`Datenquelle: ${ledgers?.pro.source || 'unbekannt'}`}
+                >
+                  {ledgers?.pro.dataQuality === 'live'
+                    ? 'Live · Kraken'
+                    : ledgers?.pro.dataQuality === 'demo'
+                      ? 'Demo-Fixture'
+                      : ledgers?.pro.dataQuality === 'error'
+                        ? 'Datenfehler'
+                        : ledgers?.pro.dataQuality === 'unavailable'
+                          ? 'Keine Daten'
+                          : 'unbekannt'}
+                </span>
+                {ledgers?.pro.error && (
+                  <span className="text-[9px] font-mono text-rose-400">{ledgers.pro.error}</span>
+                )}
               </div>
               <div className="relative w-full sm:w-64">
                 <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -485,7 +534,14 @@ export default function KrakenLedgersPanel({
                   {filteredProPositions.length > 0 ? (
                     filteredProPositions.map((pos, idx) => {
                       const isLong = pos.type === 'long';
-                      const isProfit = pos.unrealizedPnLUSD >= 0;
+                      const isProfit = (pos.unrealizedPnLUSD ?? 0) >= 0;
+                      // Quantitative liquidation distance (never a bare "Safe" claim).
+                      const liqPrice = pos.liquidationPrice;
+                      const markPrice = pos.markPrice;
+                      const liqDistancePct =
+                        typeof liqPrice === 'number' && typeof markPrice === 'number' && markPrice > 0
+                          ? (Math.abs(markPrice - liqPrice) / markPrice) * 100
+                          : null;
                       return (
                         <tr key={`${pos.id || 'pos'}-${idx}`} className="hover:bg-zinc-850/40 transition-colors">
                           {/* Contract Pair */}
@@ -530,15 +586,46 @@ export default function KrakenLedgersPanel({
 
                           {/* Mark Price */}
                           <td className="py-3 px-4 text-right font-bold text-white">
-                            ${pos.markPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            {typeof pos.markPrice === 'number' ? (
+                              <span title={`Quelle: ${pos.markPriceSource || 'unbekannt'}`}>
+                                ${pos.markPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </span>
+                            ) : (
+                              <span className="text-zinc-500 font-medium" title="Kein Markpreis verfügbar">
+                                n/a
+                              </span>
+                            )}
                           </td>
 
-                          {/* Liquidation Price */}
+                          {/* Liquidation Price — "n/a" when the exchange did not provide one */}
                           <td className="py-3 px-4 text-right">
-                            <div className="font-semibold text-rose-400">
-                              ${pos.liquidationPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                            </div>
-                            <span className="text-[9px] text-zinc-500">Liq Distance: Safe</span>
+                            {typeof pos.liquidationPrice === 'number' ? (
+                              <>
+                                <div className="font-semibold text-rose-400">
+                                  ${pos.liquidationPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </div>
+                                <span
+                                  className={`text-[9px] ${
+                                    liqDistancePct === null
+                                      ? 'text-zinc-500'
+                                      : liqDistancePct < 2
+                                        ? 'text-rose-400 font-bold'
+                                        : liqDistancePct < 5
+                                          ? 'text-amber-400 font-semibold'
+                                          : 'text-emerald-400'
+                                  }`}
+                                >
+                                  {liqDistancePct !== null
+                                    ? `Liq-Distanz: ${liqDistancePct.toFixed(1)}%`
+                                    : 'Liq-Distanz: n/a'}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <div className="font-semibold text-zinc-500">n/a</div>
+                                <span className="text-[9px] text-zinc-600">keine Quelle</span>
+                              </>
+                            )}
                           </td>
 
                           {/* Collateral / Margin */}
@@ -553,12 +640,20 @@ export default function KrakenLedgersPanel({
 
                           {/* Unrealized P&L */}
                           <td className="py-3 px-4 text-right">
-                            <div className={`font-bold text-sm ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
-                              {isProfit ? '+' : ''}${pos.unrealizedPnLUSD.toFixed(2)}
-                            </div>
-                            <div className={`text-[10px] font-semibold ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
-                              {isProfit ? '+' : ''}{pos.unrealizedPnLPercent}%
-                            </div>
+                            {pos.unrealizedPnLUSD !== null ? (
+                              <>
+                                <div className={`font-bold text-sm ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                  {isProfit ? '+' : ''}${pos.unrealizedPnLUSD.toFixed(2)}
+                                </div>
+                                {pos.unrealizedPnLPercent !== null && (
+                                  <div className={`text-[10px] font-semibold ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {isProfit ? '+' : ''}{pos.unrealizedPnLPercent}%
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <span className="text-zinc-500 font-mono text-[11px]">n/a</span>
+                            )}
                           </td>
                         </tr>
                       );

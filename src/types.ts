@@ -281,22 +281,48 @@ export interface KrakenSpotPosition {
   type: 'fiat' | 'crypto' | 'stablecoin';
 }
 
+export interface KrakenDerivativesCapabilities {
+  spotMarginPositions: boolean;
+  perpetualContracts: boolean;
+  orderbookFeed: boolean;
+  fundingRateFeed: boolean;
+  exchangeLiquidationPrice: boolean;
+  note?: string;
+}
+
+/** Provenance/quality envelope attached to ledger responses (UI plan Phase 0). */
+export interface KrakenLedgerMeta {
+  source?: string;
+  receivedAt?: string;
+  isStale?: boolean;
+  isSynthetic?: boolean;
+  dataQuality?: 'live' | 'demo' | 'unavailable' | 'error';
+  error?: string;
+  capabilities?: KrakenDerivativesCapabilities;
+}
+
 export interface KrakenProPosition {
   id: string;
   pair: string;
   type: 'long' | 'short';
   contractType: 'perpetual' | 'margin' | 'futures';
   size: number;
-  notionalValueUSD: number;
-  leverage: number;
+  notionalValueUSD: number | null;
+  leverage: number | null;
   entryPrice: number;
-  markPrice: number;
-  liquidationPrice: number;
+  markPrice: number | null;
+  markPriceSource?: string;
+  /** null = exchange did not provide one; never a heuristic estimate in live mode. */
+  liquidationPrice: number | null;
+  liquidationSource?: string;
   collateralUSD: number;
   marginRequirementUSD: number;
-  unrealizedPnLUSD: number;
-  unrealizedPnLPercent: number;
-  fundingRate?: number;
+  unrealizedPnLUSD: number | null;
+  unrealizedPnLPercent: number | null;
+  fundingRate?: number | null;
+  fundingSource?: string;
+  isSynthetic?: boolean;
+  dataQuality?: string;
   status: 'open' | 'closed';
 }
 
@@ -304,7 +330,12 @@ export interface KrakenAccountLedgers {
   mode: 'paper' | 'live';
   hasCredentials: boolean;
   lastSync: string;
-  spot: {
+  receivedAt?: string;
+  source?: { spot?: string; pro?: string };
+  dataQuality?: { spot?: string; pro?: string };
+  isSynthetic?: { spot?: boolean; pro?: boolean };
+  capabilities?: KrakenDerivativesCapabilities;
+  spot: KrakenLedgerMeta & {
     totalValueUSD: number;
     freeCashUSD: number;
     cryptoValueUSD: number;
@@ -312,7 +343,7 @@ export interface KrakenAccountLedgers {
     change24hPercent: number;
     assets: KrakenSpotPosition[];
   };
-  pro: {
+  pro: KrakenLedgerMeta & {
     totalCollateralUSD: number;
     freeMarginUSD: number;
     usedMarginUSD: number;
