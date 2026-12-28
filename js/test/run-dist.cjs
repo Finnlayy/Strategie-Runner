@@ -22,6 +22,7 @@ function makeData(n, s) {
   const highs = [];
   const lows = [];
   const opens = [];
+  const volumes = [];
   let p = 100;
   for (let i = 0; i < n; i++) {
     const drift = (100 - p) * 0.01;
@@ -35,8 +36,12 @@ function makeData(n, s) {
     highs.push(Number(h.toFixed(2)));
     lows.push(Number(l.toFixed(2)));
     opens.push(Number(o.toFixed(2)));
+    // Test-only volume (deterministic). Strategies themselves never synthesize volume.
+    volumes.push(Math.round(800 + rnd() * 1600));
   }
-  return { closes, highs, lows, opens };
+  // 5-minute bars starting at a fixed UTC epoch (open times in ms).
+  const times = Array.from({ length: n }, (_, i) => 1767225600000 + i * 300000);
+  return { closes, highs, lows, opens, times, volumes };
 }
 
 function runCall(code, ctx) {
@@ -55,7 +60,8 @@ function baseCtx(k, orders, shared) {
     highs: data.highs.slice(0, k + 1),
     lows: data.lows.slice(0, k + 1),
     opens: data.opens.slice(0, k + 1),
-    volumes: undefined,
+    times: data.times.slice(0, k + 1),
+    volumes: data.volumes.slice(0, k + 1),
     executeOrder: (side, amount, price, meta) => {
       orders.push({ bar: k, side, amount, price, meta });
     },
@@ -95,7 +101,8 @@ for (const o of ordersA) {
     pos = o.meta.direction;
   } else if (o.meta.intent === 'exit') {
     if (pos === null) violations.push(`bar ${o.bar}: exit while flat`);
-    pos = null;
+    // Partial exits (TP1-TP4) keep the position open; only full exits flatten it.
+    if (!o.meta.partial) pos = null;
   }
 }
 const entries = ordersA.filter((o) => o.meta.intent === 'entry').length;

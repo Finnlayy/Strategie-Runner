@@ -237,7 +237,9 @@ const RT = (function () {
       o = Math.min(Math.max(o, l), h);
     }
     const v = d.volumes && isNum(d.volumes[i]) ? d.volumes[i] : null;
-    return { i, o, h, l, c, v };
+    // Open time in epoch ms (optional). Strategies needing time fail closed if null.
+    const t = d.times && isNum(d.times[i]) ? d.times[i] : null;
+    return { i, o, h, l, c, v, t };
   }
 
   // Integer tick rounding followed by toFixed cleanup (no 50.00000000000001).
@@ -343,6 +345,20 @@ const RT = (function () {
     return true;
   }
 
+  // Partial exit of `amount` base units at refPrice. Falls back to a full close
+  // when the amount covers the whole remaining position.
+  function requestPartialClose(ctx, amount, refPrice, reason) {
+    const st = ctx.st;
+    if (st.side === null || !(amount > 0)) return false;
+    if (amount >= st.amount - 1e-12) return requestClose(ctx, refPrice, reason);
+    if (ctx.emit) {
+      emitOrder(ctx, st.side === 'long' ? 'sell' : 'buy', amount, refPrice,
+        { intent: 'exit', direction: st.side, reason, partial: true });
+    }
+    st.amount -= amount;
+    return true;
+  }
+
   // Watermarks move only with bars that have already been fully evaluated.
   // Call after the stop check of the same bar, so the current bar's extremes
   // cannot trigger a stop they did not exist for.
@@ -401,6 +417,7 @@ const RT = (function () {
       lows: opts.lows,
       opens: opts.opens,
       volumes: opts.volumes,
+      times: opts.times,
     };
     const n = Array.isArray(d.prices) ? d.prices.length : 0;
     if (n === 0) return;
@@ -434,6 +451,6 @@ const RT = (function () {
   return {
     COSTS, isNum, makeRma, makeEma, makeWindow, makeSma, makeAtr, makeRsi,
     makeAdx, makeMacd, quantize, stopFill, targetFill, requestOpen,
-    requestClose, updateWatermarks, ratchetStop, drive,
+    requestClose, requestPartialClose, updateWatermarks, ratchetStop, drive,
   };
 })();

@@ -121,5 +121,6 @@ RT.drive({
   lows: typeof lows === 'undefined' ? null : lows,
   opens: typeof opens === 'undefined' ? null : opens,
   volumes: typeof volumes === 'undefined' ? null : volumes,
+  times: typeof times === "undefined" ? null : times,
   executeOrder: executeOrder,
 });
